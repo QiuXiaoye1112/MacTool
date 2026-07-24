@@ -10,6 +10,10 @@ let package = Package(
     targets: [
         .executableTarget(
             name: "MacTool"
+        ),
+        .testTarget(
+            name: "MacToolTests",
+            dependencies: ["MacTool"]
         )
     ]
 )

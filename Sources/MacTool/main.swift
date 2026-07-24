@@ -35,7 +35,6 @@ final class MacToolApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private struct BatteryLevelReading {
-        let systemPercent: Int
         let rawPercent: Int
     }
 
@@ -725,17 +724,37 @@ final class MacToolApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let elapsed = now.timeIntervalSince(previousNetworkSampleAt)
         guard elapsed > 0,
               elapsed <= Tuning.realtimeRefreshInterval * 5,
-              counters.receivedBytes >= previousNetworkCounters.receivedBytes,
-              counters.sentBytes >= previousNetworkCounters.sentBytes
+              let receivedDelta = networkCounterDelta(
+                current: counters.receivedBytes,
+                previous: previousNetworkCounters.receivedBytes
+              ),
+              let sentDelta = networkCounterDelta(
+                current: counters.sentBytes,
+                previous: previousNetworkCounters.sentBytes
+              )
         else {
             currentNetworkSpeed = nil
             return
         }
 
         currentNetworkSpeed = NetworkSpeed(
-            downloadBytesPerSecond: Double(counters.receivedBytes - previousNetworkCounters.receivedBytes) / elapsed,
-            uploadBytesPerSecond: Double(counters.sentBytes - previousNetworkCounters.sentBytes) / elapsed
+            downloadBytesPerSecond: Double(receivedDelta) / elapsed,
+            uploadBytesPerSecond: Double(sentDelta) / elapsed
         )
+    }
+
+    private func networkCounterDelta(current: UInt64, previous: UInt64) -> UInt64? {
+        if current >= previous {
+            return current - previous
+        }
+
+        // getifaddrs exposes 32-bit counters on macOS. Busy interfaces wrap at
+        // 4 GiB, which previously made the speed disappear for one sample.
+        let modulus = UInt64(UInt32.max) + 1
+        guard current < modulus, previous < modulus else {
+            return nil
+        }
+        return current + modulus - previous
     }
 
     private func readNetworkCounters() -> NetworkCounters? {
@@ -770,23 +789,22 @@ final class MacToolApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func primaryNetworkInterface() -> String? {
-        guard let networkStore else {
-            return nil
-        }
-
-        for key in ["State:/Network/Global/IPv4", "State:/Network/Global/IPv6"] {
-            if let value = SCDynamicStoreCopyValue(networkStore, key as CFString) as? [String: Any],
-               let interface = value["PrimaryInterface"] as? String {
-                return interface.hasPrefix("utun")
-                    ? physicalNetworkInterface() ?? interface
-                    : interface
+        if let networkStore {
+            for key in ["State:/Network/Global/IPv4", "State:/Network/Global/IPv6"] {
+                if let value = SCDynamicStoreCopyValue(networkStore, key as CFString) as? [String: Any],
+                   let interface = value["PrimaryInterface"] as? String {
+                    return interface.hasPrefix("utun")
+                        ? physicalNetworkInterface() ?? interface
+                        : interface
+                }
             }
         }
-        return nil
+        return activePhysicalNetworkInterface()
     }
 
     private func physicalNetworkInterface() -> String? {
-        if let setup = SCDynamicStoreCopyValue(
+        if let networkStore,
+           let setup = SCDynamicStoreCopyValue(
             networkStore,
             "Setup:/Network/Global/IPv4" as CFString
         ) as? [String: Any],
@@ -795,10 +813,10 @@ final class MacToolApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 for family in ["IPv4", "IPv6"] {
                     let key = "State:/Network/Service/\(serviceID)/\(family)" as CFString
                     guard let state = SCDynamicStoreCopyValue(networkStore, key) as? [String: Any],
-                          state["Router"] != nil,
                           let interface = (state["InterfaceName"] ?? state["ConfirmedInterfaceName"]) as? String,
                           !interface.hasPrefix("utun"),
-                          interface != "lo0"
+                          interface != "lo0",
+                          isNetworkInterfaceActive(interface)
                     else {
                         continue
                     }
@@ -825,7 +843,8 @@ final class MacToolApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
             guard let namePointer = interface.ifa_name,
                   let socketAddress = interface.ifa_addr,
                   Int32(socketAddress.pointee.sa_family) == AF_LINK,
-                  interface.ifa_flags & UInt32(IFF_UP | IFF_RUNNING) != 0,
+                  interface.ifa_flags & UInt32(IFF_UP | IFF_RUNNING)
+                    == UInt32(IFF_UP | IFF_RUNNING),
                   let dataPointer = interface.ifa_data
             else {
                 continue
@@ -845,6 +864,30 @@ final class MacToolApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return bestMatch?.name
     }
 
+    private func isNetworkInterfaceActive(_ targetName: String) -> Bool {
+        var firstAddress: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&firstAddress) == 0, let firstAddress else {
+            return false
+        }
+        defer { freeifaddrs(firstAddress) }
+
+        var address: UnsafeMutablePointer<ifaddrs>? = firstAddress
+        while let current = address {
+            let interface = current.pointee
+            defer { address = interface.ifa_next }
+
+            guard let namePointer = interface.ifa_name,
+                  String(cString: namePointer) == targetName,
+                  let socketAddress = interface.ifa_addr,
+                  Int32(socketAddress.pointee.sa_family) == AF_LINK else {
+                continue
+            }
+            let requiredFlags = UInt32(IFF_UP | IFF_RUNNING)
+            return interface.ifa_flags & requiredFlags == requiredFlags
+        }
+        return false
+    }
+
     private func isOnBattery() -> Bool? {
         guard let unmanaged = IOPSGetProvidingPowerSourceType(nil) else {
             return nil
@@ -854,21 +897,7 @@ final class MacToolApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func isPowerAdapterConnected() -> Bool? {
-        let service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AppleSmartBattery"))
-        guard service != IO_OBJECT_NULL else {
-            return nil
-        }
-        defer { IOObjectRelease(service) }
-
-        guard let value = IORegistryEntryCreateCFProperty(
-            service,
-            "ExternalConnected" as CFString,
-            kCFAllocatorDefault,
-            0
-        )?.takeRetainedValue() as? NSNumber else {
-            return nil
-        }
-        return value.boolValue
+        BatteryReader.readSnapshot()?.externalConnected
     }
 
     private func refreshBatteryLevel() {
@@ -880,41 +909,11 @@ final class MacToolApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func readBatteryLevel() -> BatteryLevelReading? {
-        let service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AppleSmartBattery"))
-        guard service != IO_OBJECT_NULL else {
+        guard let snapshot = BatteryReader.readSnapshot(),
+              let rawPercent = snapshot.rawPercent else {
             return nil
         }
-        defer { IOObjectRelease(service) }
-
-        var unmanagedProperties: Unmanaged<CFMutableDictionary>?
-        guard IORegistryEntryCreateCFProperties(
-            service,
-            &unmanagedProperties,
-            kCFAllocatorDefault,
-            0
-        ) == KERN_SUCCESS,
-        let properties = unmanagedProperties?.takeRetainedValue() as? [String: Any],
-        let systemPercent = (properties["CurrentCapacity"] as? NSNumber)?.intValue
-        else {
-            return nil
-        }
-
-        let batteryData = properties["BatteryData"] as? [String: Any]
-        let controllerPercent = (batteryData?["StateOfCharge"] as? NSNumber)?.intValue
-        let rawCapacity = (properties["AppleRawCurrentCapacity"] as? NSNumber)?.doubleValue
-        let rawMaximum = (properties["AppleRawMaxCapacity"] as? NSNumber)?.doubleValue
-        let calculatedPercent = rawCapacity.flatMap { capacity in
-            rawMaximum.flatMap { maximum in
-                maximum > 0 ? Int((capacity / maximum * 100).rounded()) : nil
-            }
-        }
-        guard let rawPercent = controllerPercent ?? calculatedPercent else {
-            return nil
-        }
-        return BatteryLevelReading(
-            systemPercent: min(100, max(0, systemPercent)),
-            rawPercent: min(100, max(0, rawPercent))
-        )
+        return BatteryLevelReading(rawPercent: rawPercent)
     }
 
     @objc private func showBatteryInfo() {
@@ -941,104 +940,75 @@ final class MacToolApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func readBatteryInfo() -> String {
-        let service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AppleSmartBattery"))
-        guard service != IO_OBJECT_NULL else {
+        guard let snapshot = BatteryReader.readSnapshot() else {
             return "无法读取电池信息。"
         }
-        defer { IOObjectRelease(service) }
-
-        var unmanagedProperties: Unmanaged<CFMutableDictionary>?
-        guard IORegistryEntryCreateCFProperties(
-            service, &unmanagedProperties, kCFAllocatorDefault, 0
-        ) == KERN_SUCCESS,
-        let props = unmanagedProperties?.takeRetainedValue() as? [String: Any] else {
-            return "无法读取电池信息。"
-        }
-
-        let designCapacity = (props["DesignCapacity"] as? NSNumber)?.intValue
-        let rawMax = (props["AppleRawMaxCapacity"] as? NSNumber)?.intValue
-        let voltage = (props["Voltage"] as? NSNumber)?.intValue
-        let rawCurrent = (props["AppleRawCurrentCapacity"] as? NSNumber)?.intValue
 
         var lines: [String] = []
-        if let designCapacity {
+        if let designCapacity = snapshot.designCapacityMAh {
             lines.append("  设计容量　　　\(designCapacity) mAh")
         }
-        if let rawMax {
-            lines.append("  实际最大容量　\(rawMax) mAh")
+        if let fullChargeCapacity = snapshot.fullChargeCapacityMAh {
+            lines.append("  实际最大容量　\(fullChargeCapacity) mAh")
         }
-        if let rawCurrent {
-            lines.append("  当前剩余容量　\(rawCurrent) mAh")
+        if let remainingCapacity = snapshot.remainingCapacityMAh {
+            lines.append("  当前剩余容量　\(remainingCapacity) mAh")
         }
-        if let voltage {
-            lines.append("  电压　　　　　\(voltage) mV (\(String(format: "%.1f", Double(voltage) / 1000)) V)")
+        if let voltage = snapshot.voltageMillivolts {
+            lines.append("  电压　　　　　\(Int(voltage.rounded())) mV (\(String(format: "%.1f", voltage / 1000)) V)")
         }
-        if let rawCurrent, let voltage {
-            lines.append("  当前剩余能量　\(String(format: "%.1f", Double(rawCurrent) * Double(voltage) / 1_000_000)) Wh")
+        if let remainingCapacity = snapshot.remainingCapacityMAh,
+           let voltage = snapshot.voltageMillivolts {
+            lines.append("  当前剩余能量　\(String(format: "%.1f", Double(remainingCapacity) * voltage / 1_000_000)) Wh")
         }
-        if let designCapacity, let rawMax, designCapacity > 0 {
-            lines.append("  健康度　　　　\(String(format: "%.1f", Double(rawMax) / Double(designCapacity) * 100))%")
+        if let designCapacity = snapshot.designCapacityMAh,
+           let fullChargeCapacity = snapshot.fullChargeCapacityMAh,
+           designCapacity > 0 {
+            lines.append("  健康度　　　　\(String(format: "%.1f", Double(fullChargeCapacity) / Double(designCapacity) * 100))%")
         }
-        if let batteryData = props["BatteryData"] as? [String: Any],
-           let cycleCount = batteryData["CycleCount"] as? NSNumber {
-            lines.append("  循环次数　　　\(cycleCount.intValue)")
+        if let cycleCount = snapshot.cycleCount {
+            lines.append("  循环次数　　　\(cycleCount)")
         }
-        return lines.joined(separator: "\n")
+        return lines.isEmpty ? "无法读取电池信息。" : lines.joined(separator: "\n")
     }
 
     private func readBatteryPower() -> PowerReading? {
-        let service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AppleSmartBattery"))
-        guard service != IO_OBJECT_NULL else {
-            return nil
-        }
-        defer { IOObjectRelease(service) }
-
-        var unmanagedProperties: Unmanaged<CFMutableDictionary>?
-        guard IORegistryEntryCreateCFProperties(
-            service,
-            &unmanagedProperties,
-            kCFAllocatorDefault,
-            0
-        ) == KERN_SUCCESS,
-        let properties = unmanagedProperties?.takeRetainedValue() as? [String: Any],
-        let voltageMillivolts = numberValue(properties["Voltage"]),
-        let currentMilliamps = signedCurrentValue(properties["InstantAmperage"] ?? properties["Amperage"])
-        else {
+        guard let snapshot = BatteryReader.readSnapshot() else {
             return nil
         }
 
-        guard voltageMillivolts > 0,
-              voltageMillivolts < 30_000,
-              abs(currentMilliamps) < 50_000
-        else {
-            return nil
-        }
-
-        let externalConnected = (properties["ExternalConnected"] as? NSNumber)?.boolValue
+        let currentMilliamps = snapshot.currentMilliamps
+        let externalConnected = snapshot.externalConnected
         let batteryPowered = isOnBattery() ?? !(externalConnected ?? !onBattery)
         let physicallyConnected = externalConnected ?? !batteryPowered
-        let isCharging = (properties["IsCharging"] as? NSNumber)?.boolValue ?? false
-        let fullyCharged = (properties["FullyCharged"] as? NSNumber)?.boolValue ?? false
-        let systemPercent = (properties["CurrentCapacity"] as? NSNumber)?.intValue
         let chargeLimited = physicallyConnected
-            && !isCharging
-            && !fullyCharged
-            && abs(currentMilliamps) <= 50
-            && systemPercent.map { $0 < 100 } == true
-        let adapterSample = physicallyConnected ? smcPowerReader.readAdapterPowerSample() : nil
+            && !snapshot.isCharging
+            && !snapshot.fullyCharged
+            && currentMilliamps.map { abs($0) <= 50 } == true
+            && snapshot.systemPercent.map { $0 < 100 } == true
+        let smcAdapterSample = physicallyConnected
+            ? smcPowerReader.readAdapterPowerSample()
+            : nil
+        let telemetryAdapterSample = physicallyConnected
+            ? snapshot.adapterPowerSample
+            : nil
+        let adapterSystemWatts = smcAdapterSample?.systemWatts
+            ?? telemetryAdapterSample?.systemWatts
+        let adapterBatteryWatts = smcAdapterSample?.batteryWatts
+            ?? telemetryAdapterSample?.batteryWatts
         guard let flow = stabilizedPowerFlow(
             physicallyConnected: physicallyConnected,
-            smcBatteryWatts: adapterSample?.batteryWatts,
-            fallbackCurrentMilliamps: currentMilliamps,
+            smcBatteryWatts: adapterBatteryWatts,
+            fallbackCurrentMilliamps: currentMilliamps ?? 0,
             chargeLimited: chargeLimited
         ) else {
             // Hold the last rendered state across the first neutral sample after
             // plugging in, instead of flashing an adapter icon for one frame.
             return currentPowerReading
         }
-        let fallbackBatteryWatts = abs(voltageMillivolts * currentMilliamps) / 1_000_000
         if physicallyConnected {
-            guard let systemWatts = adapterSample?.systemWatts ?? smcPowerReader.readSystemWatts() else {
+            guard let systemWatts = adapterSystemWatts
+                ?? smcPowerReader.readSystemWatts() else {
                 return currentPowerReading
             }
             return PowerReading(
@@ -1046,10 +1016,14 @@ final class MacToolApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 // Keep both plugged-in values on the same SMC sampling boundary.
                 // Battery gauge current updates much more slowly and can otherwise
                 // make the displayed total exceed the adapter input by a wide margin.
-                batteryWatts: flow == .chargeLimited ? 0 : adapterSample.map { abs($0.batteryWatts) },
+                batteryWatts: flow == .chargeLimited
+                    ? 0
+                    : adapterBatteryWatts.map(abs),
                 source: .powerAdapter,
                 flow: flow,
-                chargeLimitPercent: flow == .chargeLimited ? systemPercent : nil
+                chargeLimitPercent: flow == .chargeLimited
+                    ? snapshot.systemPercent
+                    : nil
             )
         }
         if let dischargingWatts = smcPowerReader.readDischargingWatts() {
@@ -1061,6 +1035,14 @@ final class MacToolApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 chargeLimitPercent: nil
             )
         }
+        guard let voltageMillivolts = snapshot.voltageMillivolts,
+              let currentMilliamps,
+              voltageMillivolts > 0,
+              voltageMillivolts < 30_000,
+              abs(currentMilliamps) < 50_000 else {
+            return nil
+        }
+        let fallbackBatteryWatts = abs(voltageMillivolts * currentMilliamps) / 1_000_000
         return PowerReading(
             watts: fallbackBatteryWatts,
             batteryWatts: nil,
@@ -1152,21 +1134,6 @@ final class MacToolApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // Keep the previous icon, sign, and value together while a transition
         // is awaiting its second confirming sample.
         return nil
-    }
-
-    private func numberValue(_ value: Any?) -> Double? {
-        (value as? NSNumber)?.doubleValue
-    }
-
-    private func signedCurrentValue(_ value: Any?) -> Double? {
-        guard let rawValue = (value as? NSNumber)?.int64Value else {
-            return nil
-        }
-
-        if rawValue > Int64(Int32.max), rawValue <= Int64(UInt32.max) {
-            return Double(rawValue - (Int64(UInt32.max) + 1))
-        }
-        return Double(rawValue)
     }
 
     private func formatPower(_ reading: PowerReading) -> String {
@@ -1355,7 +1322,49 @@ final class MacToolApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 }
 
-let app = NSApplication.shared
-let delegate = MacToolApp()
-app.delegate = delegate
-app.run()
+@MainActor
+private func printDiagnostics() {
+    print("MacTool diagnostics")
+    print("macOS \(ProcessInfo.processInfo.operatingSystemVersionString)")
+
+    if let snapshot = BatteryReader.readSnapshot() {
+        print("battery.systemPercent=\(snapshot.systemPercent.map(String.init) ?? "unavailable")")
+        print("battery.rawPercent=\(snapshot.rawPercent.map(String.init) ?? "unavailable")")
+        print("battery.designCapacityMAh=\(snapshot.designCapacityMAh.map(String.init) ?? "unavailable")")
+        print("battery.fullChargeCapacityMAh=\(snapshot.fullChargeCapacityMAh.map(String.init) ?? "unavailable")")
+        print("battery.remainingCapacityMAh=\(snapshot.remainingCapacityMAh.map(String.init) ?? "unavailable")")
+        print("battery.voltageMillivolts=\(snapshot.voltageMillivolts.map { String(format: "%.0f", $0) } ?? "unavailable")")
+        print("battery.currentMilliamps=\(snapshot.currentMilliamps.map { String(format: "%.0f", $0) } ?? "unavailable")")
+        print("battery.externalConnected=\(snapshot.externalConnected.map(String.init) ?? "unavailable")")
+        print("battery.cycleCount=\(snapshot.cycleCount.map(String.init) ?? "unavailable")")
+        if let sample = snapshot.adapterPowerSample {
+            print("telemetry.inputWatts=\(String(format: "%.3f", sample.inputWatts))")
+            print("telemetry.systemWatts=\(String(format: "%.3f", sample.systemWatts))")
+            print("telemetry.batteryWatts=\(String(format: "%.3f", sample.batteryWatts))")
+        } else {
+            print("telemetry=unavailable")
+        }
+    } else {
+        print("battery=unavailable")
+    }
+
+    let smc = SMCPowerReader()
+    if let sample = smc.readAdapterPowerSample() {
+        print("smc.inputWatts=\(String(format: "%.3f", sample.inputWatts))")
+        print("smc.systemWatts=\(String(format: "%.3f", sample.systemWatts))")
+        print("smc.batteryWatts=\(String(format: "%.3f", sample.batteryWatts))")
+    } else if let watts = smc.readDischargingWatts() {
+        print("smc.dischargingWatts=\(String(format: "%.3f", watts))")
+    } else {
+        print("smc=unavailable")
+    }
+}
+
+if CommandLine.arguments.contains("--diagnostics") {
+    printDiagnostics()
+} else {
+    let app = NSApplication.shared
+    let delegate = MacToolApp()
+    app.delegate = delegate
+    app.run()
+}
