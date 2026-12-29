@@ -193,6 +193,8 @@ final class PowerOptimizationTests: XCTestCase {
             )
         )
         XCTAssertTrue(result.image.isTemplate)
+        XCTAssertGreaterThan(renderer.metrics.powerWidth, 0)
+        XCTAssertGreaterThanOrEqual(renderer.metrics.networkWidth, 24)
         XCTAssertGreaterThan(result.width, 0)
         XCTAssertEqual(result.image.size.width, result.width, accuracy: 0.001)
         XCTAssertEqual(result.image.size.height, 22, accuracy: 0.001)

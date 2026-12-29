@@ -129,8 +129,8 @@ final class StatusBarImageRenderer {
         horizontalPadding: CGFloat = 4,
         canvasHeight: CGFloat = 22
     ) {
-        let powerFont = NSFont.monospacedSystemFont(ofSize: 12, weight: .regular)
-        let networkFont = NSFont.monospacedSystemFont(ofSize: 8, weight: .regular)
+        let powerFont = NSFont.monospacedDigitSystemFont(ofSize: 13, weight: .medium)
+        let networkFont = NSFont.monospacedDigitSystemFont(ofSize: 8, weight: .semibold)
 
         let paragraph = NSMutableParagraphStyle()
         paragraph.alignment = .left
@@ -149,13 +149,14 @@ final class StatusBarImageRenderer {
 
         let powerSampleSize = ("99.9W" as NSString).size(withAttributes: [.font: powerFont])
         let networkSampleSize = ("↓0B" as NSString).size(withAttributes: [.font: networkFont])
+        let measuredNetworkWidth = ceil(("↓999M" as NSString).size(withAttributes: [.font: networkFont]).width)
 
         self.powerLineHeight = ceil(powerSampleSize.height)
         self.networkLineHeight = ceil(networkSampleSize.height)
         self.metrics = StatusBarMetrics(
             iconWidth: iconWidth,
             powerWidth: ceil(powerSampleSize.width),
-            networkWidth: networkWidth,
+            networkWidth: max(networkWidth, measuredNetworkWidth),
             spacing: spacing,
             metricSpacing: metricSpacing,
             horizontalPadding: horizontalPadding,
@@ -278,7 +279,7 @@ final class StatusBarImageRenderer {
             return nil
         }
         symbol.isTemplate = true
-        let configured = symbol.withSymbolConfiguration(.init(pointSize: 13, weight: .regular)) ?? symbol
+        let configured = symbol.withSymbolConfiguration(.init(pointSize: 13, weight: .medium)) ?? symbol
         let sourceSize = configured.size
         let rotatedSize = NSSize(width: sourceSize.height, height: sourceSize.width)
         guard rotatedSize.width > 0, rotatedSize.height > 0 else {
