@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.10.2
+
+- 移除 `NSStatusBarButton` 中的 `NSTextField` / `NSStackView` 子视图，改为单张 Retina 模板 `NSImage` 直接绘制到 `button.image`，彻底修复 macOS 26/27 下 `NSStatusItem` replicant 自激重绘导致的 ~45% 持续 CPU 占用问题。
+
 ## 0.10.1
 
 - 预缓存旋转后的状态栏与菜单图标，按状态 diff 更新菜单栏文案与宽度，下拉菜单关闭时跳过菜单项更新，降低主线程与 WindowServer 功耗。
