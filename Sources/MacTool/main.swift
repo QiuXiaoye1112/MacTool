@@ -17,13 +17,15 @@ private final class PassthroughStackView: NSStackView {
 final class MacToolApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private enum Tuning {
         static let refreshInterval: TimeInterval = 60
-        static let realtimeRefreshInterval: TimeInterval = 1
+        static let refreshTolerance: TimeInterval = 5
+        static let pluggedStatusRefreshInterval: TimeInterval = 15
         static let saveInterval: TimeInterval = 60
         static let statusIconWidth: CGFloat = 15
         static let statusNetworkWidth: CGFloat = 24
         static let statusSpacing: CGFloat = 3
         static let statusMetricSpacing: CGFloat = 4
         static let statusHorizontalPadding: CGFloat = 4
+        static let networkElapsedCap: TimeInterval = 5
     }
 
     private struct PowerReading {
@@ -38,7 +40,7 @@ final class MacToolApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let rawPercent: Int
     }
 
-    private enum PowerSource {
+    private enum PowerSource: Equatable {
         case battery
         case powerAdapter
     }
@@ -82,7 +84,16 @@ final class MacToolApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let statusContentStack = PassthroughStackView()
     private let smcPowerReader = SMCPowerReader()
     private var statusPowerSlotWidth: CGFloat = 0
-    private lazy var networkStore = SCDynamicStoreCreate(nil, "MacTool" as CFString, nil, nil)
+    private var rotatedStatusIconCache: [String: NSImage] = [:]
+    private var menuSymbolCache: [String: NSImage] = [:]
+    private var lastStatusRenderState: StatusBarRenderState?
+    private var lastStatusLayoutKey: StatusBarLayoutKey?
+    private var lastToolTipPowerSource: PowerSource?
+    private var networkStore: SCDynamicStore?
+    private var networkStoreRunLoopSource: CFRunLoopSource?
+    private var cachedPrimaryInterface: String?
+    private var cachedPrimaryInterfaceCString: [CChar]?
+    private var networkInterfaceNeedsRefresh = true
     private let timeItem = NSMenuItem(title: "Screen-on: 00:00", action: nil, keyEquivalent: "")
     private let chargingItem = NSMenuItem(title: "Plugged in: 00:00", action: nil, keyEquivalent: "")
     private let batteryLevelItem = NSMenuItem(title: "Battery: unavailable", action: nil, keyEquivalent: "")
@@ -123,6 +134,11 @@ final class MacToolApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var systemAwake = true
     private var sessionActive = true
     private var countingScreenTime = false
+    private var isMenuOpen = false
+    private var realtimePowerSampleStride = 1
+    private var realtimeTickCount = 0
+    private var cachedBatteryPowerStatus: BatteryPowerStatus?
+    private var cachedBatteryPowerStatusAt: Date?
     private var showPower = true
     private var currentPowerReading: PowerReading?
     private var powerWarmupSamplesRemaining = 0
@@ -139,7 +155,7 @@ final class MacToolApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         NSApp.setActivationPolicy(.accessory)
 
         configureStatusButton()
-        setStatusContent(power: "--W", network: "↓--\n↑--", symbolName: nil)
+        setStatusContent(power: "--W", download: "↓--", upload: "↑--", symbolName: nil)
 
         menu.addItem(timeItem)
         menu.addItem(chargingItem)
@@ -173,16 +189,35 @@ final class MacToolApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         sessionActive = isSessionActive()
         registerWorkspaceNotifications()
         registerPowerSourceNotifications()
+        registerNetworkConfigurationNotifications()
         restoreSavedState()
 
         powerWarmupSamplesRemaining = showPower ? 3 : 0
         update()
         updatePowerMonitoring()
         updateNetworkMonitoring()
+        refreshPowerDisplay(now: Date())
     }
 
     func applicationWillTerminate(_ notification: Notification) {
         realtimeTimer?.invalidate()
+        realtimeTimer = nil
+        refreshTimer?.invalidate()
+        refreshTimer = nil
+        if let source = powerSourceRunLoopSource {
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
+            powerSourceRunLoopSource = nil
+        }
+        if let source = networkStoreRunLoopSource {
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
+            networkStoreRunLoopSource = nil
+        }
+        if let store = networkStore {
+            SCDynamicStoreSetNotificationKeys(store, nil, nil)
+            networkStore = nil
+        }
+        NSWorkspace.shared.notificationCenter.removeObserver(self)
+        DistributedNotificationCenter.default().removeObserver(self)
         updateScreenTimer()
         updateChargingTimer(at: Date())
         saveState()
@@ -221,11 +256,15 @@ final class MacToolApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func updateRealtimeFromTimer() {
         let now = Date()
+        realtimeTickCount &+= 1
         if showPower {
-            if let battery = isOnBattery(), battery != onBattery {
-                update()
+            let shouldSamplePower = realtimeTickCount % realtimePowerSampleStride == 0
+                || powerWarmupSamplesRemaining > 0
+                || pendingPluggedPowerFlow != nil
+                || currentPowerReading == nil
+            if shouldSamplePower {
+                samplePowerReading(now: now)
             }
-            samplePowerReading()
         }
         if showNetworkSpeed {
             sampleNetworkSpeed(at: now)
@@ -238,7 +277,14 @@ final class MacToolApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func menuWillOpen(_ menu: NSMenu) {
+        isMenuOpen = true
+        cachedBatteryPowerStatus = nil
+        cachedBatteryPowerStatusAt = nil
         update()
+    }
+
+    func menuDidClose(_ menu: NSMenu) {
+        isMenuOpen = false
     }
 
     private func registerWorkspaceNotifications() {
@@ -249,6 +295,20 @@ final class MacToolApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         center.addObserver(self, selector: #selector(systemDidWake), name: NSWorkspace.didWakeNotification, object: nil)
         center.addObserver(self, selector: #selector(sessionDidResignActive), name: NSWorkspace.sessionDidResignActiveNotification, object: nil)
         center.addObserver(self, selector: #selector(sessionDidBecomeActive), name: NSWorkspace.sessionDidBecomeActiveNotification, object: nil)
+
+        let distributedCenter = DistributedNotificationCenter.default()
+        distributedCenter.addObserver(
+            self,
+            selector: #selector(screenDidLock),
+            name: Notification.Name("com.apple.screenIsLocked"),
+            object: nil
+        )
+        distributedCenter.addObserver(
+            self,
+            selector: #selector(screenDidUnlock),
+            name: Notification.Name("com.apple.screenIsUnlocked"),
+            object: nil
+        )
     }
 
     private func registerPowerSourceNotifications() {
@@ -259,30 +319,96 @@ final class MacToolApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
             let app = Unmanaged<MacToolApp>.fromOpaque(context).takeUnretainedValue()
             Task { @MainActor in
-                app.update()
+                app.handlePowerSourceNotification()
             }
         }, context)?.takeRetainedValue() else {
             return
         }
 
         powerSourceRunLoopSource = source
-        CFRunLoopAddSource(CFRunLoopGetMain(), source, .defaultMode)
+        CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
+    }
+
+    private func registerNetworkConfigurationNotifications() {
+        var context = SCDynamicStoreContext(
+            version: 0,
+            info: Unmanaged.passUnretained(self).toOpaque(),
+            retain: nil,
+            release: nil,
+            copyDescription: nil
+        )
+        let callback: SCDynamicStoreCallBack = { _, _, info in
+            guard let info else {
+                return
+            }
+            let app = Unmanaged<MacToolApp>.fromOpaque(info).takeUnretainedValue()
+            Task { @MainActor in
+                app.handleNetworkConfigurationChange()
+            }
+        }
+        guard let store = SCDynamicStoreCreate(nil, "MacTool" as CFString, callback, &context) else {
+            return
+        }
+        let keys: [CFString] = [
+            "State:/Network/Global/IPv4" as CFString,
+            "State:/Network/Global/IPv6" as CFString,
+            "Setup:/Network/Global/IPv4" as CFString
+        ]
+        let patterns: [CFString] = [
+            "State:/Network/Service/[^/]+/IPv4" as CFString,
+            "State:/Network/Service/[^/]+/IPv6" as CFString
+        ]
+        SCDynamicStoreSetNotificationKeys(store, keys as CFArray, patterns as CFArray)
+        if let source = SCDynamicStoreCreateRunLoopSource(nil, store, 0) {
+            networkStoreRunLoopSource = source
+            CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
+        }
+        networkStore = store
+    }
+
+    private func handlePowerSourceNotification() {
+        cachedBatteryPowerStatus = nil
+        cachedBatteryPowerStatusAt = nil
+        update()
+    }
+
+    private func pauseRealtimeForInactiveDisplay(now: Date, markInactive: () -> Void) {
+        updateScreenTimer()
+        markInactive()
+        countingScreenTime = false
+        screenTickUptime = ProcessInfo.processInfo.systemUptime
+        resetNetworkBaseline()
+        updateRealtimeTimer()
+        refreshMenu(now: now, forceSave: true)
+    }
+
+    private func resumeRealtimeAfterActiveDisplay() {
+        let now = Date()
+        resetNetworkBaseline()
+        update()
+        saveState()
+        updateRealtimeTimer()
+        if shouldRunRealtimeUpdates {
+            if showNetworkSpeed {
+                primeNetworkBaseline(at: now)
+            }
+            if showPower {
+                samplePowerReading(now: now)
+            }
+            refreshPowerDisplay(now: now)
+        }
     }
 
     @objc private func screensDidSleep() {
-        let now = Date()
-        updateScreenTimer()
-        screenAwake = false
-        countingScreenTime = false
-        screenTickUptime = ProcessInfo.processInfo.systemUptime
-        refreshMenu(now: now, forceSave: true)
+        pauseRealtimeForInactiveDisplay(now: Date()) {
+            screenAwake = false
+        }
     }
 
     @objc private func screensDidWake() {
         screenAwake = true
         screenTickUptime = ProcessInfo.processInfo.systemUptime
-        update()
-        saveState()
+        resumeRealtimeAfterActiveDisplay()
     }
 
     @objc private func systemWillSleep() {
@@ -291,6 +417,10 @@ final class MacToolApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         systemAwake = false
         countingScreenTime = false
         screenTickUptime = ProcessInfo.processInfo.systemUptime
+        resetNetworkBaseline()
+        updateRealtimeTimer()
+        refreshTimer?.invalidate()
+        refreshTimer = nil
         refreshMenu(now: now, forceSave: true)
     }
 
@@ -299,24 +429,35 @@ final class MacToolApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         screenAwake = true
         sessionActive = isSessionActive()
         screenTickUptime = ProcessInfo.processInfo.systemUptime
-        update()
-        saveState()
+        smcPowerReader.resetConnectionAfterWake()
+        invalidateCachedNetworkInterface()
+        cachedBatteryPowerStatus = nil
+        cachedBatteryPowerStatusAt = nil
+        resumeRealtimeAfterActiveDisplay()
     }
 
     @objc private func sessionDidResignActive() {
-        let now = Date()
-        updateScreenTimer()
-        sessionActive = false
-        countingScreenTime = false
-        screenTickUptime = ProcessInfo.processInfo.systemUptime
-        refreshMenu(now: now, forceSave: true)
+        pauseRealtimeForInactiveDisplay(now: Date()) {
+            sessionActive = false
+        }
     }
 
     @objc private func sessionDidBecomeActive() {
-        sessionActive = true
+        sessionActive = isSessionActive()
         screenTickUptime = ProcessInfo.processInfo.systemUptime
-        update()
-        saveState()
+        resumeRealtimeAfterActiveDisplay()
+    }
+
+    @objc private func screenDidLock() {
+        pauseRealtimeForInactiveDisplay(now: Date()) {
+            sessionActive = false
+        }
+    }
+
+    @objc private func screenDidUnlock() {
+        sessionActive = isSessionActive()
+        screenTickUptime = ProcessInfo.processInfo.systemUptime
+        resumeRealtimeAfterActiveDisplay()
     }
 
     private func update() {
@@ -328,12 +469,20 @@ final class MacToolApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let connected = isPowerAdapterConnected() ?? !battery
         let currentSessionActive = isSessionActive()
         var forceSave = false
+        var powerSourceChanged = false
 
-        if sessionActive != currentSessionActive {
+        let sessionChanged = sessionActive != currentSessionActive
+        if sessionChanged {
             updateScreenTimer()
             forceSave = true
         }
         sessionActive = currentSessionActive
+        if sessionChanged {
+            updateRealtimeTimer()
+            if shouldRunRealtimeUpdates && showNetworkSpeed && previousNetworkCounters == nil {
+                primeNetworkBaseline(at: now)
+            }
+        }
 
         if connected != adapterConnected {
             if adapterConnected {
@@ -346,6 +495,7 @@ final class MacToolApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
             } else {
                 pluggedAt = nil
             }
+            powerSourceChanged = true
             forceSave = true
         }
 
@@ -360,7 +510,16 @@ final class MacToolApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
             countingScreenTime = false
             screenTickUptime = ProcessInfo.processInfo.systemUptime
+            powerSourceChanged = true
             forceSave = true
+        }
+
+        if powerSourceChanged {
+            cachedBatteryPowerStatus = nil
+            cachedBatteryPowerStatusAt = nil
+            if showPower && shouldRunRealtimeUpdates {
+                samplePowerReading(now: now)
+            }
         }
 
         updateScreenTimer()
@@ -391,11 +550,13 @@ final class MacToolApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func refreshMenu(now: Date, forceSave: Bool = false) {
-        let screenText = formatDuration(displayDuration(screenOnSeconds))
-        let chargingText = formatDuration(displayDuration(chargingDuration(at: now)))
-        timeItem.title = "Screen-on: \(screenText)"
-        chargingItem.title = "Plugged in: \(chargingText)"
-        refreshBatteryLevel()
+        if isMenuOpen {
+            let screenText = formatDuration(displayDuration(screenOnSeconds))
+            let chargingText = formatDuration(displayDuration(chargingDuration(at: now)))
+            timeItem.title = "Screen-on: \(screenText)"
+            chargingItem.title = "Plugged in: \(chargingText)"
+            refreshBatteryLevel()
+        }
         refreshPowerDisplay(now: now)
 
         saveStateIfNeeded(now: now, force: forceSave)
@@ -458,51 +619,95 @@ final class MacToolApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         ])
     }
 
-    private func setStatusContent(power: String?, network: String?, symbolName: String?) {
+    private func setStatusContent(
+        power: String?,
+        download: String?,
+        upload: String?,
+        symbolName: String?
+    ) {
         guard let button = statusItem.button else {
             return
         }
 
-        statusPowerLabel.stringValue = power ?? ""
-        statusPowerLabel.isHidden = power == nil
-
-        let networkLines = network?.split(separator: "\n", omittingEmptySubsequences: false)
-        if let networkLines, networkLines.count == 2 {
-            statusDownloadLabel.stringValue = String(networkLines[0])
-            statusUploadLabel.stringValue = String(networkLines[1])
-            statusNetworkStack.isHidden = false
-        } else {
-            statusNetworkStack.isHidden = true
-        }
-
-        let accessibleTitle = [power, network]
-            .compactMap { $0 }
-            .filter { !$0.isEmpty }
-            .joined(separator: " ")
-            .replacingOccurrences(of: "\n", with: " ")
-        let powerSourceTitle: String
+        let powerSource: PowerSource
         switch currentPowerReading?.source {
         case .battery:
-            powerSourceTitle = "Battery"
+            powerSource = .battery
         case .powerAdapter:
-            powerSourceTitle = "Power adapter"
+            powerSource = .powerAdapter
         case nil:
-            powerSourceTitle = onBattery ? "Battery" : "Power adapter"
+            powerSource = onBattery ? .battery : .powerAdapter
         }
-        button.toolTip = symbolName == nil ? accessibleTitle : "\(powerSourceTitle) \(accessibleTitle)"
+        if lastToolTipPowerSource != powerSource {
+            button.toolTip = powerSource == .battery ? "MacTool — Battery" : "MacTool — Power adapter"
+            lastToolTipPowerSource = powerSource
+        }
 
-        guard let symbolName, let image = NSImage(systemSymbolName: symbolName, accessibilityDescription: button.toolTip) else {
-            statusIconView.image = nil
-            statusIconView.isHidden = true
-            updateStatusItemWidth()
+        let newState = StatusBarRenderState(
+            powerText: power,
+            downloadText: download,
+            uploadText: upload,
+            symbolName: symbolName
+        )
+        guard newState != lastStatusRenderState else {
             return
         }
 
+        let previous = lastStatusRenderState
+        if newState.powerText != previous?.powerText {
+            statusPowerLabel.stringValue = newState.powerText ?? ""
+            statusPowerLabel.isHidden = newState.powerText == nil
+        }
+
+        if newState.downloadText != previous?.downloadText || newState.uploadText != previous?.uploadText {
+            if let downloadText = newState.downloadText, let uploadText = newState.uploadText {
+                if downloadText != previous?.downloadText {
+                    statusDownloadLabel.stringValue = downloadText
+                }
+                if uploadText != previous?.uploadText {
+                    statusUploadLabel.stringValue = uploadText
+                }
+                statusNetworkStack.isHidden = false
+            } else {
+                statusNetworkStack.isHidden = true
+            }
+        }
+
+        if newState.symbolName != previous?.symbolName {
+            if let symbolName = newState.symbolName,
+               let image = rotatedStatusSymbol(symbolName) {
+                statusIconView.image = image
+                statusIconView.isHidden = false
+            } else {
+                statusIconView.image = nil
+                statusIconView.isHidden = true
+            }
+        }
+
+        let actualLayoutKey = StatusBarLayoutKey(
+            showsIcon: !statusIconView.isHidden,
+            showsPower: !statusPowerLabel.isHidden,
+            showsNetwork: !statusNetworkStack.isHidden
+        )
+        if actualLayoutKey != lastStatusLayoutKey {
+            updateStatusItemWidth()
+            lastStatusLayoutKey = actualLayoutKey
+        }
+        lastStatusRenderState = newState
+    }
+
+    private func rotatedStatusSymbol(_ name: String) -> NSImage? {
+        if let cached = rotatedStatusIconCache[name] {
+            return cached
+        }
+        guard let image = NSImage(systemSymbolName: name, accessibilityDescription: nil) else {
+            return nil
+        }
         image.isTemplate = true
         let configuredImage = image.withSymbolConfiguration(.init(pointSize: 13, weight: .regular)) ?? image
-        statusIconView.image = rotateImageClockwise(configuredImage)
-        statusIconView.isHidden = false
-        updateStatusItemWidth()
+        let rotated = rotateImageClockwise(configuredImage)
+        rotatedStatusIconCache[name] = rotated
+        return rotated
     }
 
     private func rotateImageClockwise(_ image: NSImage) -> NSImage {
@@ -538,18 +743,28 @@ final class MacToolApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func menuSymbol(_ name: String) -> NSImage? {
+        if let cached = menuSymbolCache[name] {
+            return cached
+        }
         guard let image = NSImage(systemSymbolName: name, accessibilityDescription: nil) else {
             return nil
         }
         image.isTemplate = true
+        menuSymbolCache[name] = image
         return image
     }
 
     private func scheduleNextRefresh(now: Date) {
         refreshTimer?.invalidate()
+        refreshTimer = nil
+
+        guard systemAwake else {
+            return
+        }
 
         let interval = nextRefreshInterval(now: now)
         let timer = Timer(timeInterval: interval, target: self, selector: #selector(updateFromTimer), userInfo: nil, repeats: false)
+        timer.tolerance = min(Tuning.refreshTolerance, max(0.5, interval * 0.1))
         refreshTimer = timer
         RunLoop.main.add(timer, forMode: .common)
     }
@@ -573,19 +788,25 @@ final class MacToolApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return min(Tuning.refreshInterval, max(1, secondsUntilNextMinute))
     }
 
+    private var shouldRunRealtimeUpdates: Bool {
+        (showPower || showNetworkSpeed) && screenAwake && systemAwake && sessionActive
+    }
+
     private func updatePowerMonitoring() {
         if showPower {
-            samplePowerReading()
+            samplePowerReading(now: Date())
         } else {
             currentPowerReading = nil
             powerWarmupSamplesRemaining = 0
+            cachedBatteryPowerStatus = nil
+            cachedBatteryPowerStatusAt = nil
             resetPowerFlowTracking()
         }
         updateRealtimeTimer()
     }
 
-    private func samplePowerReading() {
-        let reading = readBatteryPower()
+    private func samplePowerReading(now: Date) {
+        let reading = readBatteryPower(now: now)
         if powerWarmupSamplesRemaining > 0 {
             powerWarmupSamplesRemaining -= 1
             currentPowerReading = nil
@@ -594,25 +815,32 @@ final class MacToolApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         currentPowerReading = reading
     }
 
-    private func resetPowerFlowTracking() {
-        lastPowerAdapterConnected = nil
+    private func resetPowerFlowTracking(lastAdapterConnected: Bool? = nil) {
+        lastPowerAdapterConnected = lastAdapterConnected
         stablePluggedPowerFlow = .adapter
         pendingPluggedPowerFlow = nil
         pendingPluggedPowerFlowCount = 0
     }
 
-    private func updateNetworkMonitoring() {
+    private func resetNetworkBaseline() {
         previousNetworkCounters = nil
         previousNetworkSampleAt = nil
+    }
+
+    private func primeNetworkBaseline(at now: Date) {
+        let counters = readNetworkCounters()
+        previousNetworkCounters = counters
+        previousNetworkSampleAt = now
+        currentNetworkSpeed = counters == nil
+            ? nil
+            : NetworkSpeed(downloadBytesPerSecond: 0, uploadBytesPerSecond: 0)
+    }
+
+    private func updateNetworkMonitoring() {
+        resetNetworkBaseline()
 
         if showNetworkSpeed {
-            let now = Date()
-            let counters = readNetworkCounters()
-            previousNetworkCounters = counters
-            previousNetworkSampleAt = now
-            currentNetworkSpeed = counters == nil
-                ? nil
-                : NetworkSpeed(downloadBytesPerSecond: 0, uploadBytesPerSecond: 0)
+            primeNetworkBaseline(at: Date())
         } else {
             currentNetworkSpeed = nil
         }
@@ -623,66 +851,90 @@ final class MacToolApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         realtimeTimer?.invalidate()
         realtimeTimer = nil
 
-        guard showPower || showNetworkSpeed else {
+        guard let cadence = RealtimeCadence.resolve(
+            showPower: showPower,
+            showNetworkSpeed: showNetworkSpeed,
+            isDisplayActive: screenAwake && systemAwake && sessionActive
+        ) else {
             return
         }
 
+        realtimePowerSampleStride = cadence.powerSampleStride
+        realtimeTickCount = 0
+
         let timer = Timer(
-            timeInterval: Tuning.realtimeRefreshInterval,
+            timeInterval: cadence.interval,
             target: self,
             selector: #selector(updateRealtimeFromTimer),
             userInfo: nil,
             repeats: true
         )
-        timer.tolerance = 0.05
+        timer.tolerance = cadence.tolerance
         realtimeTimer = timer
         RunLoop.main.add(timer, forMode: .common)
     }
 
     private func refreshPowerDisplay(now: Date) {
         let powerText = showPower ? (currentPowerReading.map { formatCompactPower($0.watts) } ?? "--W") : nil
-        let networkText = showNetworkSpeed ? (currentNetworkSpeed.map { formatNetworkStatus($0) } ?? "↓--\n↑--") : nil
-        powerItem.isHidden = !showPower
-        batteryPowerItem.isHidden = !showPower || currentPowerReading?.source != .powerAdapter
-        networkItem.isHidden = !showNetworkSpeed
-        powerToggleItem.state = showPower ? .on : .off
-        networkToggleItem.state = showNetworkSpeed ? .on : .off
-
-        if let currentPowerReading, showPower {
-            if currentPowerReading.source == .powerAdapter {
-                powerItem.image = menuSymbol("powerplug.fill")
-                powerItem.title = "System Power: \(formatPowerWatts(currentPowerReading.watts))"
-                batteryPowerItem.image = menuSymbol(batteryPowerSymbolName(for: currentPowerReading.flow))
-                if currentPowerReading.flow == .chargeLimited {
-                    if let limit = currentPowerReading.chargeLimitPercent {
-                        batteryPowerItem.title = "Charging Paused (limit reached at \(limit)%)"
-                    } else {
-                        batteryPowerItem.title = "Charging Paused (limit reached)"
-                    }
-                } else if let batteryWatts = currentPowerReading.batteryWatts {
-                    batteryPowerItem.title = "Battery Power: \(formatBatteryPower(batteryWatts, flow: currentPowerReading.flow))"
-                } else {
-                    batteryPowerItem.title = "Battery Power: unavailable"
-                }
+        let downloadText: String?
+        let uploadText: String?
+        if showNetworkSpeed {
+            if let currentNetworkSpeed {
+                downloadText = "↓\(formatCompactByteRate(currentNetworkSpeed.downloadBytesPerSecond))"
+                uploadText = "↑\(formatCompactByteRate(currentNetworkSpeed.uploadBytesPerSecond))"
             } else {
-                powerItem.image = menuSymbol("battery.100")
-                powerItem.title = "Power: \(formatPower(currentPowerReading))"
+                downloadText = "↓--"
+                uploadText = "↑--"
             }
         } else {
-            powerItem.image = menuSymbol("bolt.fill")
-            powerItem.title = "Power: unavailable"
-            batteryPowerItem.title = "Battery Power: unavailable"
+            downloadText = nil
+            uploadText = nil
         }
 
-        if let currentNetworkSpeed, showNetworkSpeed {
-            networkItem.title = "Network: \(formatNetworkMenu(currentNetworkSpeed))"
-        } else {
-            networkItem.title = "Network: unavailable"
+        if isMenuOpen {
+            powerItem.isHidden = !showPower
+            batteryPowerItem.isHidden = !showPower || currentPowerReading?.source != .powerAdapter
+            networkItem.isHidden = !showNetworkSpeed
+            powerToggleItem.state = showPower ? .on : .off
+            networkToggleItem.state = showNetworkSpeed ? .on : .off
+
+            if let currentPowerReading, showPower {
+                if currentPowerReading.source == .powerAdapter {
+                    powerItem.image = menuSymbol("powerplug.fill")
+                    powerItem.title = "System Power: \(formatPowerWatts(currentPowerReading.watts))"
+                    batteryPowerItem.image = menuSymbol(batteryPowerSymbolName(for: currentPowerReading.flow))
+                    if currentPowerReading.flow == .chargeLimited {
+                        if let limit = currentPowerReading.chargeLimitPercent {
+                            batteryPowerItem.title = "Charging Paused (limit reached at \(limit)%)"
+                        } else {
+                            batteryPowerItem.title = "Charging Paused (limit reached)"
+                        }
+                    } else if let batteryWatts = currentPowerReading.batteryWatts {
+                        batteryPowerItem.title = "Battery Power: \(formatBatteryPower(batteryWatts, flow: currentPowerReading.flow))"
+                    } else {
+                        batteryPowerItem.title = "Battery Power: unavailable"
+                    }
+                } else {
+                    powerItem.image = menuSymbol("battery.100")
+                    powerItem.title = "Power: \(formatPower(currentPowerReading))"
+                }
+            } else {
+                powerItem.image = menuSymbol("bolt.fill")
+                powerItem.title = "Power: unavailable"
+                batteryPowerItem.title = "Battery Power: unavailable"
+            }
+
+            if let currentNetworkSpeed, showNetworkSpeed {
+                networkItem.title = "Network: \(formatNetworkMenu(currentNetworkSpeed))"
+            } else {
+                networkItem.title = "Network: unavailable"
+            }
         }
 
         setStatusContent(
             power: powerText,
-            network: networkText,
+            download: downloadText,
+            upload: uploadText,
             symbolName: currentPowerReading.map(statusPowerSymbolName)
                 ?? (onBattery ? "battery.100" : "powerplug.fill")
         )
@@ -723,14 +975,16 @@ final class MacToolApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         let elapsed = now.timeIntervalSince(previousNetworkSampleAt)
         guard elapsed > 0,
-              elapsed <= Tuning.realtimeRefreshInterval * 5,
-              let receivedDelta = networkCounterDelta(
+              elapsed <= Tuning.networkElapsedCap,
+              let downloadBytesPerSecond = NetworkRateCalculator.bytesPerSecond(
                 current: counters.receivedBytes,
-                previous: previousNetworkCounters.receivedBytes
+                previous: previousNetworkCounters.receivedBytes,
+                elapsed: elapsed
               ),
-              let sentDelta = networkCounterDelta(
+              let uploadBytesPerSecond = NetworkRateCalculator.bytesPerSecond(
                 current: counters.sentBytes,
-                previous: previousNetworkCounters.sentBytes
+                previous: previousNetworkCounters.sentBytes,
+                elapsed: elapsed
               )
         else {
             currentNetworkSpeed = nil
@@ -738,71 +992,116 @@ final class MacToolApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
 
         currentNetworkSpeed = NetworkSpeed(
-            downloadBytesPerSecond: Double(receivedDelta) / elapsed,
-            uploadBytesPerSecond: Double(sentDelta) / elapsed
+            downloadBytesPerSecond: downloadBytesPerSecond,
+            uploadBytesPerSecond: uploadBytesPerSecond
         )
     }
 
-    private func networkCounterDelta(current: UInt64, previous: UInt64) -> UInt64? {
-        if current >= previous {
-            return current - previous
-        }
+    private func invalidateCachedNetworkInterface() {
+        networkInterfaceNeedsRefresh = true
+        cachedPrimaryInterface = nil
+        cachedPrimaryInterfaceCString = nil
+    }
 
-        // getifaddrs exposes 32-bit counters on macOS. Busy interfaces wrap at
-        // 4 GiB, which previously made the speed disappear for one sample.
-        let modulus = UInt64(UInt32.max) + 1
-        guard current < modulus, previous < modulus else {
-            return nil
-        }
-        return current + modulus - previous
+    private func handleNetworkConfigurationChange() {
+        invalidateCachedNetworkInterface()
     }
 
     private func readNetworkCounters() -> NetworkCounters? {
-        guard let primaryInterface = primaryNetworkInterface() else {
-            return nil
-        }
-
         var firstAddress: UnsafeMutablePointer<ifaddrs>?
         guard getifaddrs(&firstAddress) == 0, let firstAddress else {
             return nil
         }
         defer { freeifaddrs(firstAddress) }
 
-        var address: UnsafeMutablePointer<ifaddrs>? = firstAddress
-        while let current = address {
-            let interface = current.pointee
-            if let namePointer = interface.ifa_name,
-               String(cString: namePointer) == primaryInterface,
-               let socketAddress = interface.ifa_addr,
-               Int32(socketAddress.pointee.sa_family) == AF_LINK,
-               let dataPointer = interface.ifa_data {
+        if networkInterfaceNeedsRefresh || cachedPrimaryInterface == nil || cachedPrimaryInterfaceCString == nil {
+            refreshCachedPrimaryInterface(in: firstAddress)
+        }
+
+        if let interfaceName = cachedPrimaryInterface,
+           let interfaceCString = cachedPrimaryInterfaceCString,
+           let counters = findLinkCounters(
+            in: firstAddress,
+            matchingCString: interfaceCString,
+            interfaceName: interfaceName
+           ) {
+            return counters
+        }
+
+        // The cached interface disappeared or went down; refresh once against the same snapshot.
+        refreshCachedPrimaryInterface(in: firstAddress)
+        guard let interfaceName = cachedPrimaryInterface,
+              let interfaceCString = cachedPrimaryInterfaceCString else {
+            return nil
+        }
+        return findLinkCounters(
+            in: firstAddress,
+            matchingCString: interfaceCString,
+            interfaceName: interfaceName
+        )
+    }
+
+    private func refreshCachedPrimaryInterface(in firstAddress: UnsafeMutablePointer<ifaddrs>) {
+        networkInterfaceNeedsRefresh = false
+        guard let interfaceName = primaryNetworkInterface(in: firstAddress) else {
+            cachedPrimaryInterface = nil
+            cachedPrimaryInterfaceCString = nil
+            return
+        }
+        cachedPrimaryInterface = interfaceName
+        cachedPrimaryInterfaceCString = Array(interfaceName.utf8CString)
+    }
+
+    private func findLinkCounters(
+        in firstAddress: UnsafeMutablePointer<ifaddrs>,
+        matchingCString target: [CChar],
+        interfaceName: String
+    ) -> NetworkCounters? {
+        let requiredFlags = UInt32(IFF_UP | IFF_RUNNING)
+        return target.withUnsafeBufferPointer { targetBuffer -> NetworkCounters? in
+            guard let targetPointer = targetBuffer.baseAddress else {
+                return nil
+            }
+            var address: UnsafeMutablePointer<ifaddrs>? = firstAddress
+            while let current = address {
+                let interface = current.pointee
+                address = interface.ifa_next
+
+                guard let socketAddress = interface.ifa_addr,
+                      Int32(socketAddress.pointee.sa_family) == AF_LINK,
+                      interface.ifa_flags & requiredFlags == requiredFlags,
+                      let dataPointer = interface.ifa_data,
+                      let namePointer = interface.ifa_name,
+                      strcmp(namePointer, targetPointer) == 0
+                else {
+                    continue
+                }
                 let data = dataPointer.assumingMemoryBound(to: if_data.self).pointee
                 return NetworkCounters(
-                    interface: primaryInterface,
+                    interface: interfaceName,
                     receivedBytes: UInt64(data.ifi_ibytes),
                     sentBytes: UInt64(data.ifi_obytes)
                 )
             }
-            address = interface.ifa_next
+            return nil
         }
-        return nil
     }
 
-    private func primaryNetworkInterface() -> String? {
+    private func primaryNetworkInterface(in firstAddress: UnsafeMutablePointer<ifaddrs>) -> String? {
         if let networkStore {
             for key in ["State:/Network/Global/IPv4", "State:/Network/Global/IPv6"] {
                 if let value = SCDynamicStoreCopyValue(networkStore, key as CFString) as? [String: Any],
                    let interface = value["PrimaryInterface"] as? String {
                     return interface.hasPrefix("utun")
-                        ? physicalNetworkInterface() ?? interface
+                        ? physicalNetworkInterface(in: firstAddress) ?? interface
                         : interface
                 }
             }
         }
-        return activePhysicalNetworkInterface()
+        return activePhysicalNetworkInterface(in: firstAddress)
     }
 
-    private func physicalNetworkInterface() -> String? {
+    private func physicalNetworkInterface(in firstAddress: UnsafeMutablePointer<ifaddrs>) -> String? {
         if let networkStore,
            let setup = SCDynamicStoreCopyValue(
             networkStore,
@@ -816,7 +1115,7 @@ final class MacToolApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
                           let interface = (state["InterfaceName"] ?? state["ConfirmedInterfaceName"]) as? String,
                           !interface.hasPrefix("utun"),
                           interface != "lo0",
-                          isNetworkInterfaceActive(interface)
+                          isNetworkInterfaceActive(interface, in: firstAddress)
                     else {
                         continue
                     }
@@ -824,27 +1123,21 @@ final class MacToolApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 }
             }
         }
-        return activePhysicalNetworkInterface()
+        return activePhysicalNetworkInterface(in: firstAddress)
     }
 
-    private func activePhysicalNetworkInterface() -> String? {
-        var firstAddress: UnsafeMutablePointer<ifaddrs>?
-        guard getifaddrs(&firstAddress) == 0, let firstAddress else {
-            return nil
-        }
-        defer { freeifaddrs(firstAddress) }
-
+    private func activePhysicalNetworkInterface(in firstAddress: UnsafeMutablePointer<ifaddrs>) -> String? {
+        let requiredFlags = UInt32(IFF_UP | IFF_RUNNING)
         var bestMatch: (name: String, bytes: UInt64)?
         var address: UnsafeMutablePointer<ifaddrs>? = firstAddress
         while let current = address {
             let interface = current.pointee
-            defer { address = interface.ifa_next }
+            address = interface.ifa_next
 
             guard let namePointer = interface.ifa_name,
                   let socketAddress = interface.ifa_addr,
                   Int32(socketAddress.pointee.sa_family) == AF_LINK,
-                  interface.ifa_flags & UInt32(IFF_UP | IFF_RUNNING)
-                    == UInt32(IFF_UP | IFF_RUNNING),
+                  interface.ifa_flags & requiredFlags == requiredFlags,
                   let dataPointer = interface.ifa_data
             else {
                 continue
@@ -864,28 +1157,31 @@ final class MacToolApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return bestMatch?.name
     }
 
-    private func isNetworkInterfaceActive(_ targetName: String) -> Bool {
-        var firstAddress: UnsafeMutablePointer<ifaddrs>?
-        guard getifaddrs(&firstAddress) == 0, let firstAddress else {
+    private func isNetworkInterfaceActive(
+        _ targetName: String,
+        in firstAddress: UnsafeMutablePointer<ifaddrs>
+    ) -> Bool {
+        let requiredFlags = UInt32(IFF_UP | IFF_RUNNING)
+        let targetCString = Array(targetName.utf8CString)
+        return targetCString.withUnsafeBufferPointer { targetBuffer -> Bool in
+            guard let targetPointer = targetBuffer.baseAddress else {
+                return false
+            }
+            var address: UnsafeMutablePointer<ifaddrs>? = firstAddress
+            while let current = address {
+                let interface = current.pointee
+                address = interface.ifa_next
+
+                guard let socketAddress = interface.ifa_addr,
+                      Int32(socketAddress.pointee.sa_family) == AF_LINK,
+                      let namePointer = interface.ifa_name,
+                      strcmp(namePointer, targetPointer) == 0 else {
+                    continue
+                }
+                return interface.ifa_flags & requiredFlags == requiredFlags
+            }
             return false
         }
-        defer { freeifaddrs(firstAddress) }
-
-        var address: UnsafeMutablePointer<ifaddrs>? = firstAddress
-        while let current = address {
-            let interface = current.pointee
-            defer { address = interface.ifa_next }
-
-            guard let namePointer = interface.ifa_name,
-                  String(cString: namePointer) == targetName,
-                  let socketAddress = interface.ifa_addr,
-                  Int32(socketAddress.pointee.sa_family) == AF_LINK else {
-                continue
-            }
-            let requiredFlags = UInt32(IFF_UP | IFF_RUNNING)
-            return interface.ifa_flags & requiredFlags == requiredFlags
-        }
-        return false
     }
 
     private func isOnBattery() -> Bool? {
@@ -897,7 +1193,7 @@ final class MacToolApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func isPowerAdapterConnected() -> Bool? {
-        BatteryReader.readSnapshot()?.externalConnected
+        BatteryReader.readExternalConnected()
     }
 
     private func refreshBatteryLevel() {
@@ -972,32 +1268,84 @@ final class MacToolApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return lines.isEmpty ? "无法读取电池信息。" : lines.joined(separator: "\n")
     }
 
-    private func readBatteryPower() -> PowerReading? {
-        guard let snapshot = BatteryReader.readSnapshot() else {
-            return nil
+    private func pluggedBatteryPowerStatus(now: Date) -> BatteryPowerStatus? {
+        if let cached = cachedBatteryPowerStatus,
+           let cachedAt = cachedBatteryPowerStatusAt,
+           now.timeIntervalSince(cachedAt) < Tuning.pluggedStatusRefreshInterval {
+            return cached
+        }
+        let fresh = BatteryReader.readPowerStatus()
+        cachedBatteryPowerStatus = fresh
+        cachedBatteryPowerStatusAt = now
+        return fresh
+    }
+
+    private func readBatteryPower(now: Date) -> PowerReading? {
+        if !adapterConnected {
+            if let dischargingWatts = smcPowerReader.readDischargingWatts() {
+                resetPowerFlowTracking(lastAdapterConnected: false)
+                return PowerReading(
+                    watts: dischargingWatts,
+                    batteryWatts: nil,
+                    source: .battery,
+                    flow: .discharging,
+                    chargeLimitPercent: nil
+                )
+            }
+
+            guard let status = BatteryReader.readPowerStatus() else {
+                return nil
+            }
+            if status.externalConnected == true {
+                cachedBatteryPowerStatus = status
+                cachedBatteryPowerStatusAt = now
+            }
+            resetPowerFlowTracking(lastAdapterConnected: false)
+            guard let voltageMillivolts = status.voltageMillivolts,
+                  let currentMilliamps = status.currentMilliamps,
+                  voltageMillivolts > 0,
+                  voltageMillivolts < 30_000,
+                  abs(currentMilliamps) < 50_000 else {
+                return nil
+            }
+            let fallbackBatteryWatts = abs(voltageMillivolts * currentMilliamps) / 1_000_000
+            return PowerReading(
+                watts: fallbackBatteryWatts,
+                batteryWatts: nil,
+                source: .battery,
+                flow: .discharging,
+                chargeLimitPercent: nil
+            )
         }
 
-        let currentMilliamps = snapshot.currentMilliamps
-        let externalConnected = snapshot.externalConnected
-        let batteryPowered = isOnBattery() ?? !(externalConnected ?? !onBattery)
-        let physicallyConnected = externalConnected ?? !batteryPowered
-        let chargeLimited = physicallyConnected
-            && !snapshot.isCharging
-            && !snapshot.fullyCharged
-            && currentMilliamps.map { abs($0) <= 50 } == true
-            && snapshot.systemPercent.map { $0 < 100 } == true
-        let smcAdapterSample = physicallyConnected
-            ? smcPowerReader.readAdapterPowerSample()
-            : nil
-        let telemetryAdapterSample = physicallyConnected
-            ? snapshot.adapterPowerSample
-            : nil
+        let smcOutcome = smcPowerReader.readAdapterPowerSampleOutcome()
+        let smcAdapterSample: SMCPowerReader.AdapterPowerSample?
+        let telemetryAdapterSample: BatterySnapshot.AdapterPowerSample?
+        switch smcOutcome {
+        case .transientMismatch:
+            return currentPowerReading
+        case .sample(let sample):
+            smcAdapterSample = sample
+            telemetryAdapterSample = nil
+        case .unavailable:
+            smcAdapterSample = nil
+            telemetryAdapterSample = BatteryReader.readPowerTelemetrySample()
+        }
+
+        let status = pluggedBatteryPowerStatus(now: now)
+        let currentMilliamps = status?.currentMilliamps
+        let chargeLimited = status.map { status in
+            !status.isCharging
+                && !status.fullyCharged
+                && status.currentMilliamps.map { abs($0) <= 50 } == true
+                && status.systemPercent.map { $0 < 100 } == true
+        } ?? false
         let adapterSystemWatts = smcAdapterSample?.systemWatts
             ?? telemetryAdapterSample?.systemWatts
         let adapterBatteryWatts = smcAdapterSample?.batteryWatts
             ?? telemetryAdapterSample?.batteryWatts
         guard let flow = stabilizedPowerFlow(
-            physicallyConnected: physicallyConnected,
+            physicallyConnected: true,
             smcBatteryWatts: adapterBatteryWatts,
             fallbackCurrentMilliamps: currentMilliamps ?? 0,
             chargeLimited: chargeLimited
@@ -1006,49 +1354,31 @@ final class MacToolApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
             // plugging in, instead of flashing an adapter icon for one frame.
             return currentPowerReading
         }
-        if physicallyConnected {
-            guard let systemWatts = adapterSystemWatts
-                ?? smcPowerReader.readSystemWatts() else {
-                return currentPowerReading
-            }
-            return PowerReading(
-                watts: systemWatts,
-                // Keep both plugged-in values on the same SMC sampling boundary.
-                // Battery gauge current updates much more slowly and can otherwise
-                // make the displayed total exceed the adapter input by a wide margin.
-                batteryWatts: flow == .chargeLimited
-                    ? 0
-                    : adapterBatteryWatts.map(abs),
-                source: .powerAdapter,
-                flow: flow,
-                chargeLimitPercent: flow == .chargeLimited
-                    ? snapshot.systemPercent
-                    : nil
-            )
+
+        let systemWatts: Double?
+        if let adapterSystemWatts {
+            systemWatts = adapterSystemWatts
+        } else if smcPowerReader.isAvailable {
+            systemWatts = smcPowerReader.readSystemWatts()
+        } else {
+            systemWatts = nil
         }
-        if let dischargingWatts = smcPowerReader.readDischargingWatts() {
-            return PowerReading(
-                watts: dischargingWatts,
-                batteryWatts: nil,
-                source: .battery,
-                flow: .discharging,
-                chargeLimitPercent: nil
-            )
+        guard let systemWatts else {
+            return currentPowerReading
         }
-        guard let voltageMillivolts = snapshot.voltageMillivolts,
-              let currentMilliamps,
-              voltageMillivolts > 0,
-              voltageMillivolts < 30_000,
-              abs(currentMilliamps) < 50_000 else {
-            return nil
-        }
-        let fallbackBatteryWatts = abs(voltageMillivolts * currentMilliamps) / 1_000_000
         return PowerReading(
-            watts: fallbackBatteryWatts,
-            batteryWatts: nil,
-            source: .battery,
-            flow: .discharging,
-            chargeLimitPercent: nil
+            watts: systemWatts,
+            // Keep both plugged-in values on the same SMC sampling boundary.
+            // Battery gauge current updates much more slowly and can otherwise
+            // make the displayed total exceed the adapter input by a wide margin.
+            batteryWatts: flow == .chargeLimited
+                ? 0
+                : adapterBatteryWatts.map(abs),
+            source: .powerAdapter,
+            flow: flow,
+            chargeLimitPercent: flow == .chargeLimited
+                ? status?.systemPercent
+                : nil
         )
     }
 
@@ -1171,10 +1501,6 @@ final class MacToolApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return "\(min(999, Int(watts.rounded())))W"
         }
         return String(format: "%.1fW", watts)
-    }
-
-    private func formatNetworkStatus(_ speed: NetworkSpeed) -> String {
-        "↓\(formatCompactByteRate(speed.downloadBytesPerSecond))\n↑\(formatCompactByteRate(speed.uploadBytesPerSecond))"
     }
 
     private func formatNetworkMenu(_ speed: NetworkSpeed) -> String {

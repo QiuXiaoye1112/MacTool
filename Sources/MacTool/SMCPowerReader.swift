@@ -14,6 +14,37 @@ final class SMCPowerReader {
         }
     }
 
+    enum AdapterSampleOutcome {
+        case sample(AdapterPowerSample)
+        case transientMismatch
+        case unavailable
+    }
+
+    private enum KeyCode {
+        static let ppbr: UInt32 = 0x5050_4252 // "PPBR"
+        static let pdtr: UInt32 = 0x5044_5452 // "PDTR"
+        static let pstr: UInt32 = 0x5053_5452 // "PSTR"
+    }
+
+    private enum DataTypeCode {
+        static let flt: UInt32 = 0x666C_7420 // "flt "
+        static let ui8: UInt32 = 0x7569_3820 // "ui8 "
+        static let ui16: UInt32 = 0x7569_3136 // "ui16"
+        static let ui32: UInt32 = 0x7569_3332 // "ui32"
+    }
+
+    private enum KeyInfoOutcome {
+        case info(KeyInfo)
+        case unsupported
+        case ioError
+    }
+
+    private enum KeyReadOutcome {
+        case value(Double)
+        case unsupported
+        case ioError
+    }
+
     private enum Command: UInt8 {
         case readBytes = 5
         case readKeyInfo = 9
@@ -69,6 +100,12 @@ final class SMCPowerReader {
     private let kernelIndex: UInt32 = 2
     private var connection: io_connect_t = 0
     private var keyInfoCache: [UInt32: KeyInfo] = [:]
+    private var unsupportedKeys: Set<UInt32> = []
+    private var lastFailedOpenUptime: TimeInterval?
+
+    var isAvailable: Bool {
+        connection != 0
+    }
 
     init() {
         openConnection()
@@ -80,12 +117,28 @@ final class SMCPowerReader {
         }
     }
 
+    func resetConnectionAfterWake() {
+        closeConnection()
+        unsupportedKeys.removeAll(keepingCapacity: true)
+        lastFailedOpenUptime = nil
+        openConnection()
+    }
+
     func readDischargingWatts() -> Double? {
         readWithReconnect { self.validatedDischargingWatts() }
     }
 
-    func readAdapterPowerSample() -> AdapterPowerSample? {
+    func readAdapterPowerSampleOutcome() -> AdapterSampleOutcome {
         readWithReconnect { self.validatedAdapterPowerSample() }
+    }
+
+    func readAdapterPowerSample() -> AdapterPowerSample? {
+        switch readAdapterPowerSampleOutcome() {
+        case .sample(let sample):
+            return sample
+        case .transientMismatch, .unavailable:
+            return nil
+        }
     }
 
     func readAdapterWatts() -> Double? {
@@ -96,15 +149,19 @@ final class SMCPowerReader {
         readWithReconnect { self.validatedSystemWatts() }
     }
 
-    private func readWithReconnect<T>(_ read: () -> T?) -> T? {
-        if let value = read() {
-            return value
+    private func readWithReconnect<T>(_ read: () -> (value: T, status: SMCReadStatus)) -> T {
+        let first = read()
+        guard SMCReadRetryPolicy.shouldReconnect(for: first.status) else {
+            return first.value
         }
 
         // The AppleSMC user client can become stale after sleep/wake.
         closeConnection()
         openConnection()
-        return read()
+        guard connection != 0 else {
+            return first.value
+        }
+        return read().value
     }
 
     private func openConnection() {
@@ -112,16 +169,27 @@ final class SMCPowerReader {
             return
         }
 
+        let now = ProcessInfo.processInfo.systemUptime
+        guard SMCReadRetryPolicy.canAttemptOpen(
+            now: now,
+            lastFailedOpenAt: lastFailedOpenUptime
+        ) else {
+            return
+        }
+
         let service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AppleSMC"))
         guard service != IO_OBJECT_NULL else {
+            lastFailedOpenUptime = now
             return
         }
         defer { IOObjectRelease(service) }
 
         guard IOServiceOpen(service, mach_task_self_, 0, &connection) == kIOReturnSuccess else {
             connection = 0
+            lastFailedOpenUptime = now
             return
         }
+        lastFailedOpenUptime = nil
     }
 
     private func closeConnection() {
@@ -132,29 +200,45 @@ final class SMCPowerReader {
         keyInfoCache.removeAll(keepingCapacity: true)
     }
 
-    private func validatedDischargingWatts() -> Double? {
-        guard let batteryPower = readValue(key: "PPBR"), batteryPower.isFinite else {
-            return nil
+    private func validatedDischargingWatts() -> (value: Double?, status: SMCReadStatus) {
+        switch readValue(keyCode: KeyCode.ppbr) {
+        case .value(let batteryPower):
+            guard batteryPower.isFinite else {
+                return (nil, .transientMismatch)
+            }
+            let watts = abs(batteryPower)
+            return watts < 300 ? (watts, .success) : (nil, .transientMismatch)
+        case .unsupported:
+            return (nil, .unsupported)
+        case .ioError:
+            return (nil, .connectionError)
         }
-        let watts = abs(batteryPower)
-        return watts < 300 ? watts : nil
     }
 
-    private func validatedAdapterPowerSample() -> AdapterPowerSample? {
+    private func validatedAdapterPowerSample() -> (value: AdapterSampleOutcome, status: SMCReadStatus) {
         // SMC keys are read sequentially, not as an atomic snapshot. Read both
         // twice and reject a sample if either side changed during the read; this
         // avoids briefly showing adapter input as battery charging power.
-        guard let adapterPower1 = readValue(key: "PDTR"), adapterPower1.isFinite,
-              let systemPower1 = readValue(key: "PSTR"), systemPower1.isFinite,
-              let adapterPower2 = readValue(key: "PDTR"), adapterPower2.isFinite,
-              let systemPower2 = readValue(key: "PSTR"), systemPower2.isFinite
-        else {
-            return nil
+        let r1 = readFiniteValue(KeyCode.pdtr)
+        guard let adapterPower1 = r1.value else {
+            return (r1.status == .transientMismatch ? .transientMismatch : .unavailable, r1.status)
+        }
+        let r2 = readFiniteValue(KeyCode.pstr)
+        guard let systemPower1 = r2.value else {
+            return (r2.status == .transientMismatch ? .transientMismatch : .unavailable, r2.status)
+        }
+        let r3 = readFiniteValue(KeyCode.pdtr)
+        guard let adapterPower2 = r3.value else {
+            return (r3.status == .transientMismatch ? .transientMismatch : .unavailable, r3.status)
+        }
+        let r4 = readFiniteValue(KeyCode.pstr)
+        guard let systemPower2 = r4.value else {
+            return (r4.status == .transientMismatch ? .transientMismatch : .unavailable, r4.status)
         }
         guard abs(adapterPower2 - adapterPower1) <= 3,
               abs(systemPower2 - systemPower1) <= 3
         else {
-            return nil
+            return (.transientMismatch, .transientMismatch)
         }
         let adapterPower = (adapterPower1 + adapterPower2) / 2
         let systemPower = (systemPower1 + systemPower2) / 2
@@ -162,46 +246,71 @@ final class SMCPowerReader {
               systemPower >= 0, systemPower < 300,
               abs(adapterPower - systemPower) < 300
         else {
-            return nil
+            return (.transientMismatch, .transientMismatch)
         }
-        return AdapterPowerSample(inputWatts: adapterPower, systemWatts: systemPower)
+        return (.sample(AdapterPowerSample(inputWatts: adapterPower, systemWatts: systemPower)), .success)
     }
 
-    private func validatedAdapterWatts() -> Double? {
+    private func readFiniteValue(_ keyCode: UInt32) -> (value: Double?, status: SMCReadStatus) {
+        switch readValue(keyCode: keyCode) {
+        case .value(let value):
+            guard value.isFinite else {
+                return (nil, .transientMismatch)
+            }
+            return (value, .success)
+        case .unsupported:
+            return (nil, .unsupported)
+        case .ioError:
+            return (nil, .connectionError)
+        }
+    }
+
+    private func validatedAdapterWatts() -> (value: Double?, status: SMCReadStatus) {
         // PDTR is adapter input power. PSTR keeps the display useful on machines
         // where adapter input is unavailable, but excludes charging overhead.
-        for key in ["PDTR", "PSTR"] {
-            guard let power = readValue(key: key), power.isFinite else {
-                continue
-            }
-            let watts = max(0, power)
-            if watts < 300 {
-                return watts
-            }
-        }
-        return nil
+        validatedFirstWatts(keys: [KeyCode.pdtr, KeyCode.pstr])
     }
 
-    private func validatedSystemWatts() -> Double? {
-        for key in ["PSTR", "PDTR"] {
-            guard let power = readValue(key: key), power.isFinite else {
-                continue
-            }
-            let watts = max(0, power)
-            if watts < 300 {
-                return watts
-            }
-        }
-        return nil
+    private func validatedSystemWatts() -> (value: Double?, status: SMCReadStatus) {
+        validatedFirstWatts(keys: [KeyCode.pstr, KeyCode.pdtr])
     }
 
-    private func readValue(key: String) -> Double? {
-        guard connection != 0, let keyCode = fourCharacterCode(key) else {
-            return nil
+    private func validatedFirstWatts(keys: [UInt32]) -> (value: Double?, status: SMCReadStatus) {
+        var sawTransient = false
+        for keyCode in keys {
+            switch readValue(keyCode: keyCode) {
+            case .value(let power):
+                guard power.isFinite else {
+                    sawTransient = true
+                    continue
+                }
+                let watts = max(0, power)
+                if watts < 300 {
+                    return (watts, .success)
+                }
+                sawTransient = true
+            case .unsupported:
+                continue
+            case .ioError:
+                return (nil, .connectionError)
+            }
+        }
+        return (nil, sawTransient ? .transientMismatch : .unsupported)
+    }
+
+    private func readValue(keyCode: UInt32) -> KeyReadOutcome {
+        guard connection != 0 else {
+            return .ioError
         }
 
-        guard let keyInfo = readKeyInfo(keyCode), keyInfo.dataSize > 0, keyInfo.dataSize <= 32 else {
-            return nil
+        let keyInfo: KeyInfo
+        switch readKeyInfo(keyCode) {
+        case .info(let info):
+            keyInfo = info
+        case .unsupported:
+            return .unsupported
+        case .ioError:
+            return .ioError
         }
 
         var input = KeyData()
@@ -210,37 +319,65 @@ final class SMCPowerReader {
         input.keyInfo.dataSize = keyInfo.dataSize
         input.data8 = Command.readBytes.rawValue
 
-        guard call(input: &input, output: &output) == kIOReturnSuccess, output.result == 0 else {
-            return nil
+        guard call(input: &input, output: &output) == kIOReturnSuccess else {
+            return .ioError
+        }
+        guard output.result == 0 else {
+            unsupportedKeys.insert(keyCode)
+            return .unsupported
         }
 
-        let bytes = byteArray(output.bytes)
-        switch fourCharacterString(keyInfo.dataType) {
-        case "flt ":
-            let bits = UInt32(bytes[0])
-                | UInt32(bytes[1]) << 8
-                | UInt32(bytes[2]) << 16
-                | UInt32(bytes[3]) << 24
-            return Double(Float(bitPattern: bits))
-        case "ui8 ":
-            return Double(bytes[0])
-        case "ui16":
-            return Double(UInt16(bytes[0]) << 8 | UInt16(bytes[1]))
-        case "ui32":
-            return Double(
-                UInt32(bytes[0]) << 24
-                    | UInt32(bytes[1]) << 16
-                    | UInt32(bytes[2]) << 8
-                    | UInt32(bytes[3])
-            )
-        default:
-            return nil
+        return withUnsafeBytes(of: output.bytes) { raw -> KeyReadOutcome in
+            switch keyInfo.dataType {
+            case DataTypeCode.flt:
+                guard raw.count >= 4 else {
+                    unsupportedKeys.insert(keyCode)
+                    return .unsupported
+                }
+                let bits = UInt32(raw[0])
+                    | UInt32(raw[1]) << 8
+                    | UInt32(raw[2]) << 16
+                    | UInt32(raw[3]) << 24
+                return .value(Double(Float(bitPattern: bits)))
+            case DataTypeCode.ui8:
+                guard raw.count >= 1 else {
+                    unsupportedKeys.insert(keyCode)
+                    return .unsupported
+                }
+                return .value(Double(raw[0]))
+            case DataTypeCode.ui16:
+                guard raw.count >= 2 else {
+                    unsupportedKeys.insert(keyCode)
+                    return .unsupported
+                }
+                return .value(Double(UInt16(raw[0]) << 8 | UInt16(raw[1])))
+            case DataTypeCode.ui32:
+                guard raw.count >= 4 else {
+                    unsupportedKeys.insert(keyCode)
+                    return .unsupported
+                }
+                return .value(Double(
+                    UInt32(raw[0]) << 24
+                        | UInt32(raw[1]) << 16
+                        | UInt32(raw[2]) << 8
+                        | UInt32(raw[3])
+                ))
+            default:
+                unsupportedKeys.insert(keyCode)
+                return .unsupported
+            }
         }
     }
 
-    private func readKeyInfo(_ key: UInt32) -> KeyInfo? {
+    private func readKeyInfo(_ key: UInt32) -> KeyInfoOutcome {
+        if unsupportedKeys.contains(key) {
+            return .unsupported
+        }
         if let cached = keyInfoCache[key] {
-            return cached
+            return .info(cached)
+        }
+        guard connection != 0 else {
+            return .ioError
         }
 
         var input = KeyData()
@@ -248,12 +385,19 @@ final class SMCPowerReader {
         input.key = key
         input.data8 = Command.readKeyInfo.rawValue
 
-        guard call(input: &input, output: &output) == kIOReturnSuccess, output.result == 0 else {
-            return nil
+        guard call(input: &input, output: &output) == kIOReturnSuccess else {
+            return .ioError
+        }
+        guard output.result == 0,
+              output.keyInfo.dataSize > 0,
+              output.keyInfo.dataSize <= 32
+        else {
+            unsupportedKeys.insert(key)
+            return .unsupported
         }
 
         keyInfoCache[key] = output.keyInfo
-        return output.keyInfo
+        return .info(output.keyInfo)
     }
 
     private func call(input: inout KeyData, output: inout KeyData) -> kern_return_t {
@@ -267,26 +411,5 @@ final class SMCPowerReader {
             &output,
             &outputSize
         )
-    }
-
-    private func fourCharacterCode(_ string: String) -> UInt32? {
-        let bytes = Array(string.utf8)
-        guard bytes.count == 4 else {
-            return nil
-        }
-        return bytes.reduce(0) { ($0 << 8) | UInt32($1) }
-    }
-
-    private func fourCharacterString(_ code: UInt32) -> String {
-        String(bytes: [
-            UInt8((code >> 24) & 0xff),
-            UInt8((code >> 16) & 0xff),
-            UInt8((code >> 8) & 0xff),
-            UInt8(code & 0xff)
-        ], encoding: .ascii) ?? ""
-    }
-
-    private func byteArray(_ bytes: Bytes) -> [UInt8] {
-        withUnsafeBytes(of: bytes) { Array($0) }
     }
 }
