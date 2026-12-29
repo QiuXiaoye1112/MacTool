@@ -25,6 +25,15 @@ struct BatterySnapshot {
     let adapterPowerSample: AdapterPowerSample?
 }
 
+struct BatteryPowerStatus {
+    let externalConnected: Bool?
+    let isCharging: Bool
+    let fullyCharged: Bool
+    let systemPercent: Int?
+    let voltageMillivolts: Double?
+    let currentMilliamps: Double?
+}
+
 enum BatteryReader {
     static func readSnapshot() -> BatterySnapshot? {
         guard let batteryProperties = properties(for: "AppleSmartBattery") else {
@@ -35,6 +44,53 @@ enum BatteryReader {
             batteryProperties: batteryProperties,
             packProperties: packProperties
         )
+    }
+
+    static func readExternalConnected() -> Bool? {
+        withService(named: "AppleSmartBattery") { service in
+            boolean(property("ExternalConnected", from: service))
+        }
+    }
+
+    static func readPowerTelemetrySample() -> BatterySnapshot.AdapterPowerSample? {
+        withService(named: "AppleSmartBattery") { service in
+            adapterPowerSample(from: dictionary(property("PowerTelemetryData", from: service)))
+        }
+    }
+
+    static func readPowerStatus() -> BatteryPowerStatus? {
+        withService(named: "AppleSmartBattery") { service in
+            let externalConnected = boolean(property("ExternalConnected", from: service))
+            let topIsCharging = boolean(property("IsCharging", from: service))
+            let topFullyCharged = boolean(property("FullyCharged", from: service))
+            let topSystemPercent = integer(property("CurrentCapacity", from: service))
+                .map(clampedPercent)
+            let voltageMillivolts = positiveNumber(property("Voltage", from: service))
+                ?? positiveNumber(property("AppleRawBatteryVoltage", from: service))
+            let currentMilliamps = signedCurrent(property("InstantAmperage", from: service))
+                ?? signedCurrent(property("Amperage", from: service))
+
+            let needsBatteryData = topIsCharging == nil
+                || topFullyCharged == nil
+                || topSystemPercent == nil
+            let batteryData = needsBatteryData
+                ? dictionary(property("BatteryData", from: service))
+                : nil
+
+            return BatteryPowerStatus(
+                externalConnected: externalConnected,
+                isCharging: topIsCharging
+                    ?? boolean(batteryData?["IsCharging"])
+                    ?? false,
+                fullyCharged: topFullyCharged
+                    ?? boolean(batteryData?["FullyCharged"])
+                    ?? false,
+                systemPercent: topSystemPercent
+                    ?? integer(batteryData?["CurrentCapacity"]).map(clampedPercent),
+                voltageMillivolts: voltageMillivolts,
+                currentMilliamps: currentMilliamps
+            )
+        }
     }
 
     static func snapshot(
@@ -123,7 +179,10 @@ enum BatteryReader {
         )
     }
 
-    private static func properties(for serviceClass: String) -> [String: Any]? {
+    private static func withService<T>(
+        named serviceClass: String,
+        _ body: (io_service_t) -> T?
+    ) -> T? {
         let service = IOServiceGetMatchingService(
             kIOMainPortDefault,
             IOServiceMatching(serviceClass)
@@ -132,17 +191,31 @@ enum BatteryReader {
             return nil
         }
         defer { IOObjectRelease(service) }
+        return body(service)
+    }
 
-        var unmanagedProperties: Unmanaged<CFMutableDictionary>?
-        guard IORegistryEntryCreateCFProperties(
+    private static func property(_ key: String, from service: io_service_t) -> Any? {
+        IORegistryEntryCreateCFProperty(
             service,
-            &unmanagedProperties,
+            key as CFString,
             kCFAllocatorDefault,
             0
-        ) == KERN_SUCCESS else {
-            return nil
+        )?.takeRetainedValue()
+    }
+
+    private static func properties(for serviceClass: String) -> [String: Any]? {
+        withService(named: serviceClass) { service in
+            var unmanagedProperties: Unmanaged<CFMutableDictionary>?
+            guard IORegistryEntryCreateCFProperties(
+                service,
+                &unmanagedProperties,
+                kCFAllocatorDefault,
+                0
+            ) == KERN_SUCCESS else {
+                return nil
+            }
+            return unmanagedProperties?.takeRetainedValue() as? [String: Any]
         }
-        return unmanagedProperties?.takeRetainedValue() as? [String: Any]
     }
 
     private static func adapterPowerSample(
