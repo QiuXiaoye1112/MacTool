@@ -7,13 +7,6 @@ import SystemConfiguration
 import Darwin
 
 @MainActor
-private final class PassthroughStackView: NSStackView {
-    override func hitTest(_ point: NSPoint) -> NSView? {
-        nil
-    }
-}
-
-@MainActor
 final class MacToolApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private enum Tuning {
         static let refreshInterval: TimeInterval = 60
@@ -76,15 +69,14 @@ final class MacToolApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     private let menu = NSMenu()
-    private let statusIconView = NSImageView()
-    private let statusPowerLabel = NSTextField(labelWithString: "")
-    private let statusDownloadLabel = NSTextField(labelWithString: "")
-    private let statusUploadLabel = NSTextField(labelWithString: "")
-    private let statusNetworkStack = PassthroughStackView()
-    private let statusContentStack = PassthroughStackView()
+    private let statusBarRenderer = StatusBarImageRenderer(
+        iconWidth: Tuning.statusIconWidth,
+        networkWidth: Tuning.statusNetworkWidth,
+        spacing: Tuning.statusSpacing,
+        metricSpacing: Tuning.statusMetricSpacing,
+        horizontalPadding: Tuning.statusHorizontalPadding
+    )
     private let smcPowerReader = SMCPowerReader()
-    private var statusPowerSlotWidth: CGFloat = 0
-    private var rotatedStatusIconCache: [String: NSImage] = [:]
     private var menuSymbolCache: [String: NSImage] = [:]
     private var lastStatusRenderState: StatusBarRenderState?
     private var lastStatusLayoutKey: StatusBarLayoutKey?
@@ -570,53 +562,9 @@ final class MacToolApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         button.title = ""
         button.image = nil
-        button.imagePosition = .noImage
-
-        statusIconView.imageScaling = .scaleProportionallyDown
-        statusIconView.translatesAutoresizingMaskIntoConstraints = false
-        NSLayoutConstraint.activate([
-            statusIconView.widthAnchor.constraint(equalToConstant: Tuning.statusIconWidth),
-            statusIconView.heightAnchor.constraint(equalToConstant: Tuning.statusIconWidth)
-        ])
-
-        statusPowerLabel.font = .monospacedSystemFont(ofSize: 12, weight: .regular)
-        statusPowerLabel.lineBreakMode = .byClipping
-        statusPowerLabel.maximumNumberOfLines = 1
-        statusPowerLabel.alignment = .left
-        statusPowerSlotWidth = ceil(
-            ("99.9W" as NSString).size(withAttributes: [.font: statusPowerLabel.font!]).width
-        )
-        statusPowerLabel.translatesAutoresizingMaskIntoConstraints = false
-        statusPowerLabel.widthAnchor.constraint(equalToConstant: statusPowerSlotWidth).isActive = true
-
-        for label in [statusDownloadLabel, statusUploadLabel] {
-            label.font = .monospacedSystemFont(ofSize: 8, weight: .regular)
-            label.lineBreakMode = .byClipping
-            label.maximumNumberOfLines = 1
-        }
-
-        statusNetworkStack.orientation = .vertical
-        statusNetworkStack.alignment = .leading
-        statusNetworkStack.distribution = .fillEqually
-        statusNetworkStack.spacing = -1
-        statusNetworkStack.translatesAutoresizingMaskIntoConstraints = false
-        statusNetworkStack.widthAnchor.constraint(equalToConstant: Tuning.statusNetworkWidth).isActive = true
-        statusNetworkStack.addArrangedSubview(statusDownloadLabel)
-        statusNetworkStack.addArrangedSubview(statusUploadLabel)
-
-        statusContentStack.orientation = .horizontal
-        statusContentStack.alignment = .centerY
-        statusContentStack.spacing = Tuning.statusSpacing
-        statusContentStack.addArrangedSubview(statusIconView)
-        statusContentStack.addArrangedSubview(statusPowerLabel)
-        statusContentStack.addArrangedSubview(statusNetworkStack)
-        statusContentStack.setCustomSpacing(Tuning.statusMetricSpacing, after: statusPowerLabel)
-        statusContentStack.translatesAutoresizingMaskIntoConstraints = false
-        button.addSubview(statusContentStack)
-        NSLayoutConstraint.activate([
-            statusContentStack.centerXAnchor.constraint(equalTo: button.centerXAnchor),
-            statusContentStack.centerYAnchor.constraint(equalTo: button.centerYAnchor)
-        ])
+        button.imagePosition = .imageOnly
+        button.imageScaling = .scaleNone
+        button.toolTip = "MacTool"
     }
 
     private func setStatusContent(
@@ -653,93 +601,23 @@ final class MacToolApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return
         }
 
-        let previous = lastStatusRenderState
-        if newState.powerText != previous?.powerText {
-            statusPowerLabel.stringValue = newState.powerText ?? ""
-            statusPowerLabel.isHidden = newState.powerText == nil
-        }
-
-        if newState.downloadText != previous?.downloadText || newState.uploadText != previous?.uploadText {
-            if let downloadText = newState.downloadText, let uploadText = newState.uploadText {
-                if downloadText != previous?.downloadText {
-                    statusDownloadLabel.stringValue = downloadText
-                }
-                if uploadText != previous?.uploadText {
-                    statusUploadLabel.stringValue = uploadText
-                }
-                statusNetworkStack.isHidden = false
-            } else {
-                statusNetworkStack.isHidden = true
+        let backingScale = button.window?.backingScaleFactor
+            ?? NSScreen.main?.backingScaleFactor
+            ?? 2.0
+        if let rendered = statusBarRenderer.render(state: newState, backingScale: backingScale) {
+            button.image = rendered.image
+            if newState.layoutKey != lastStatusLayoutKey || statusItem.length != rendered.width {
+                statusItem.length = rendered.width
+            }
+        } else {
+            button.image = nil
+            if statusItem.length != 0 {
+                statusItem.length = 0
             }
         }
 
-        if newState.symbolName != previous?.symbolName {
-            if let symbolName = newState.symbolName,
-               let image = rotatedStatusSymbol(symbolName) {
-                statusIconView.image = image
-                statusIconView.isHidden = false
-            } else {
-                statusIconView.image = nil
-                statusIconView.isHidden = true
-            }
-        }
-
-        let actualLayoutKey = StatusBarLayoutKey(
-            showsIcon: !statusIconView.isHidden,
-            showsPower: !statusPowerLabel.isHidden,
-            showsNetwork: !statusNetworkStack.isHidden
-        )
-        if actualLayoutKey != lastStatusLayoutKey {
-            updateStatusItemWidth()
-            lastStatusLayoutKey = actualLayoutKey
-        }
+        lastStatusLayoutKey = newState.layoutKey
         lastStatusRenderState = newState
-    }
-
-    private func rotatedStatusSymbol(_ name: String) -> NSImage? {
-        if let cached = rotatedStatusIconCache[name] {
-            return cached
-        }
-        guard let image = NSImage(systemSymbolName: name, accessibilityDescription: nil) else {
-            return nil
-        }
-        image.isTemplate = true
-        let configuredImage = image.withSymbolConfiguration(.init(pointSize: 13, weight: .regular)) ?? image
-        let rotated = rotateImageClockwise(configuredImage)
-        rotatedStatusIconCache[name] = rotated
-        return rotated
-    }
-
-    private func rotateImageClockwise(_ image: NSImage) -> NSImage {
-        let rotatedSize = NSSize(width: image.size.height, height: image.size.width)
-        let rotated = NSImage(size: rotatedSize)
-        rotated.lockFocus()
-        let transform = NSAffineTransform()
-        transform.translateX(by: rotatedSize.width, yBy: 0)
-        transform.rotate(byDegrees: 90)
-        transform.concat()
-        image.draw(at: .zero, from: NSRect(origin: .zero, size: image.size), operation: .sourceOver, fraction: 1)
-        rotated.unlockFocus()
-        rotated.isTemplate = true
-        return rotated
-    }
-
-    private func updateStatusItemWidth() {
-        let visibleWidths = [
-            statusIconView.isHidden ? nil : Tuning.statusIconWidth,
-            statusPowerLabel.isHidden ? nil : statusPowerSlotWidth,
-            statusNetworkStack.isHidden ? nil : Tuning.statusNetworkWidth
-        ].compactMap { $0 }
-        let spacing = CGFloat(max(0, visibleWidths.count - 1)) * statusContentStack.spacing
-        let metricSpacingAdjustment = Tuning.statusMetricSpacing - Tuning.statusSpacing
-        let extraPowerSpacing = !statusPowerLabel.isHidden && !statusNetworkStack.isHidden
-            ? metricSpacingAdjustment
-            : 0
-        statusItem.length = ceil(
-            visibleWidths.reduce(0, +)
-                + spacing
-                + extraPowerSpacing
-        ) + Tuning.statusHorizontalPadding
     }
 
     private func menuSymbol(_ name: String) -> NSImage? {

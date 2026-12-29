@@ -102,4 +102,99 @@ final class PowerOptimizationTests: XCTestCase {
         XCTAssertFalse(SMCReadRetryPolicy.canAttemptOpen(now: 100, lastFailedOpenAt: 50, backoffInterval: 60))
         XCTAssertTrue(SMCReadRetryPolicy.canAttemptOpen(now: 110, lastFailedOpenAt: 50, backoffInterval: 60))
     }
+
+    func testStatusBarLayoutFrames() throws {
+        let metrics = StatusBarMetrics(
+            iconWidth: 15,
+            powerWidth: 38,
+            networkWidth: 24,
+            spacing: 3,
+            metricSpacing: 4,
+            horizontalPadding: 4,
+            canvasHeight: 22
+        )
+
+        let allVisible = StatusBarLayoutFrames.compute(
+            for: StatusBarRenderState(
+                powerText: "12.3W",
+                downloadText: "↓1.2K",
+                uploadText: "↑340B",
+                symbolName: "battery.100"
+            ),
+            metrics: metrics
+        )
+        XCTAssertEqual(allVisible.totalWidth, 88, accuracy: 0.001)
+        let iconFrame = try XCTUnwrap(allVisible.iconFrame)
+        let powerFrame = try XCTUnwrap(allVisible.powerFrame)
+        let networkFrame = try XCTUnwrap(allVisible.networkFrame)
+        XCTAssertEqual(iconFrame.minX, 2, accuracy: 0.001)
+        XCTAssertEqual(iconFrame.width, 15, accuracy: 0.001)
+        XCTAssertEqual(iconFrame.height, 15, accuracy: 0.001)
+        XCTAssertEqual(iconFrame.minY, 3.5, accuracy: 0.001)
+        XCTAssertEqual(powerFrame.minX - iconFrame.maxX, 3, accuracy: 0.001)
+        XCTAssertEqual(networkFrame.minX - powerFrame.maxX, 4, accuracy: 0.001)
+
+        let iconAndPower = StatusBarLayoutFrames.compute(
+            for: StatusBarRenderState(
+                powerText: "12.3W",
+                downloadText: nil,
+                uploadText: nil,
+                symbolName: "battery.100"
+            ),
+            metrics: metrics
+        )
+        XCTAssertEqual(iconAndPower.totalWidth, 60, accuracy: 0.001)
+        XCTAssertNotNil(iconAndPower.iconFrame)
+        XCTAssertNotNil(iconAndPower.powerFrame)
+        XCTAssertNil(iconAndPower.networkFrame)
+
+        let iconAndNetwork = StatusBarLayoutFrames.compute(
+            for: StatusBarRenderState(
+                powerText: nil,
+                downloadText: "↓1.2K",
+                uploadText: "↑340B",
+                symbolName: "battery.100"
+            ),
+            metrics: metrics
+        )
+        XCTAssertEqual(iconAndNetwork.totalWidth, 46, accuracy: 0.001)
+        let netOnlyIcon = try XCTUnwrap(iconAndNetwork.iconFrame)
+        let netOnlyNet = try XCTUnwrap(iconAndNetwork.networkFrame)
+        XCTAssertNil(iconAndNetwork.powerFrame)
+        XCTAssertEqual(netOnlyNet.minX - netOnlyIcon.maxX, 3, accuracy: 0.001)
+
+        let empty = StatusBarLayoutFrames.compute(
+            for: StatusBarRenderState(
+                powerText: nil,
+                downloadText: nil,
+                uploadText: nil,
+                symbolName: nil
+            ),
+            metrics: metrics
+        )
+        XCTAssertEqual(empty.totalWidth, 0)
+        XCTAssertNil(empty.iconFrame)
+        XCTAssertNil(empty.powerFrame)
+        XCTAssertNil(empty.networkFrame)
+    }
+
+    @MainActor
+    func testStatusBarImageRendererProducesTemplateImage() throws {
+        let renderer = StatusBarImageRenderer()
+        let result = try XCTUnwrap(
+            renderer.render(
+                state: StatusBarRenderState(
+                    powerText: "12.3W",
+                    downloadText: "↓1.2K",
+                    uploadText: "↑340B",
+                    symbolName: nil
+                ),
+                backingScale: 2.0
+            )
+        )
+        XCTAssertTrue(result.image.isTemplate)
+        XCTAssertGreaterThan(result.width, 0)
+        XCTAssertEqual(result.image.size.width, result.width, accuracy: 0.001)
+        XCTAssertEqual(result.image.size.height, 22, accuracy: 0.001)
+    }
 }
