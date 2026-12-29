@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.10.3
+
+- 状态栏文字改用系统菜单栏同款等宽数字字体（`monospacedDigitSystemFont`，功耗 `13pt Medium`、网速 `8pt Semibold`），保持原有两行网速堆叠布局不变，修复模板图渲染下字体偏细的问题。
+
 ## 0.10.2
 
 - 移除 `NSStatusBarButton` 中的 `NSTextField` / `NSStackView` 子视图，改为单张 Retina 模板 `NSImage` 直接绘制到 `button.image`，彻底修复 macOS 26/27 下 `NSStatusItem` replicant 自激重绘导致的 ~45% 持续 CPU 占用问题。
