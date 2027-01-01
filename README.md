@@ -13,7 +13,7 @@
 
 ## 安装
 
-从 [GitHub Releases](https://github.com/QiuXiaoye1112/MacTool/releases/latest) 下载最新的 `MacTool-*-arm64.dmg`，打开后把 `MacTool.app` 拖入 `Applications`。
+从 [GitHub Releases](https://github.com/nulleaf/MacTool/releases/latest) 下载最新的 `MacTool-*-arm64.dmg`，打开后把 `MacTool.app` 拖入 `Applications`。
 
 当前安装包使用本地签名，首次启动若被 macOS 拦截，请在 Finder 中右键 `MacTool.app`，选择“打开”。
 
@@ -34,7 +34,7 @@
 无需安装第三方依赖，macOS 自带 Python 3 或你自己安装的 Python 3 都可以。
 
 ```bash
-git clone https://github.com/QiuXiaoye1112/MacTool.git
+git clone https://github.com/nulleaf/MacTool.git
 cd MacTool
 python3 screen_time_terminal.py
 ```
